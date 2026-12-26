@@ -1,28 +1,57 @@
-// Package store persists indexed Plimsoll state in Postgres.
 package store
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"math/big"
-	"strconv"
-	"strings"
-	"sort"
-	"time"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"golang.org/x/crypto/bcrypt"
-
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/metrics"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
+	"golang.org/x/crypto/bcrypt"
+	"math/big"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
 )
 
+// SearchAssets returns up to 20 assets whose code, issuer, SEP-1 currency name
+// or organisation name contains q, ignoring case.
+func (s *Store) SearchAssets(ctx context.Context, q string) ([]coverage.Asset, error) {
+	pattern := "%" + q + "%"
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+assetCols+`
+		FROM assets
+		WHERE code ILIKE $1
+		   OR issuer ILIKE $1
+		   OR (toml IS NOT NULL AND (
+		        toml->'currency'->>'name' ILIKE $1
+		        OR toml->>'org_name' ILIKE $1
+		   ))
+		ORDER BY code, issuer
+		LIMIT 20`, pattern)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []coverage.Asset
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
 var ErrNotFound = errors.New("not found")
+
 var ErrForbidden = errors.New("forbidden")
 
 // ErrLockNotAcquired is returned by TryPostLock when another poster instance
@@ -37,12 +66,21 @@ const MaxWebhooksPerKey = 10
 var ErrWebhookLimit = errors.New("webhook endpoint limit reached")
 
 type Store struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	timeouts QueryTimeouts
+
+	// retryPolicy governs retries of operations that fail with a lost or
+	// refused database connection. Open fills it from OpenOptions; a Store
+	// built directly keeps the defaults.
+	retryPolicy RetryPolicy
 
 	// Publisher receives events newly written by ApplyEvents, after the
 	// transaction that stored them commits, so live API streams see data that
 	// is already readable through the REST endpoints. Nil publishes nothing.
 	Publisher Publisher
+
+	cacheMu sync.RWMutex
+	cache   *coverageCache
 }
 
 // Publisher is the fan-out surface ingestion needs. It must not block: the
@@ -112,38 +150,135 @@ type AuditEvent struct {
 	Timestamp time.Time `json:"timestamp"`
 }
 
+// OpenOptions tunes the connection pool and startup migrations.
+// The zero value keeps the driver's pool defaults and applies pending
+// migrations, which is what the service does on startup.
+type OpenOptions struct {
+	// MaxConns caps the pool size. Zero keeps pgxpool's default, max(4, NumCPU).
+	MaxConns int32
+	// MaxConnIdleTime closes a connection after it has been idle this long.
+	// Zero keeps pgxpool's default (30m). Use a negative duration to disable
+	// idle reclamation.
+	MaxConnIdleTime time.Duration
+	// SkipMigrations leaves the schema untouched instead of applying pending
+	// migrations before returning the store.
+	SkipMigrations bool
+	// ConnectAttempts is how many times Open tries to connect and ping before
+	// returning an error. Zero uses DefaultRetryAttempts.
+	ConnectAttempts int
+	// RetryBaseDelay is the wait before the second connection attempt. It
+	// doubles after each failure, up to RetryMaxDelay. Zero uses
+	// DefaultRetryBaseDelay.
+	RetryBaseDelay time.Duration
+	// RetryMaxDelay caps the exponential wait between connection attempts.
+	// Zero uses DefaultRetryMaxDelay.
+	RetryMaxDelay time.Duration
+	// Timeouts are the per-query-type deadlines applied through the pool's
+	// query tracer. A zero field falls back to DefaultQueryTimeouts.
+	Timeouts QueryTimeouts
+}
+
+// RetryPolicy returns the connection retry policy described by opts.
+func (opts OpenOptions) RetryPolicy() RetryPolicy {
+	return RetryPolicy{
+		Attempts:  opts.ConnectAttempts,
+		BaseDelay: opts.RetryBaseDelay,
+		MaxDelay:  opts.RetryMaxDelay,
+	}.Normalize()
+}
+
 // Open connects to the database and brings its schema up to date by applying
 // any pending migrations (see migrate.go).
 func Open(ctx context.Context, url string) (*Store, error) {
-	return OpenWithPassword(ctx, url, "")
+	return OpenWithOptions(ctx, url, "", OpenOptions{})
 }
 
 // OpenWithPassword is Open with the connection password replaced by password
 // when it is non-empty. It is how a database password fetched from a secrets
 // backend is used without writing it into DATABASE_URL.
 func OpenWithPassword(ctx context.Context, url, password string) (*Store, error) {
-	cfg, err := poolConfig(url, password)
+	return OpenWithOptions(ctx, url, password, OpenOptions{})
+}
+
+// OpenWithConfig is OpenWithPassword with per-query-type timeouts. A zero
+// field in timeouts falls back to DefaultQueryTimeouts.
+func OpenWithConfig(ctx context.Context, url, password string, timeouts QueryTimeouts) (*Store, error) {
+	return OpenWithOptions(ctx, url, password, OpenOptions{Timeouts: timeouts})
+}
+
+// OpenWithOptions connects with a tuned pool and applies pending migrations
+// unless opts.SkipMigrations is set.
+func OpenWithOptions(ctx context.Context, url, password string, opts OpenOptions) (*Store, error) {
+	cfg, err := poolConfigWithOptions(url, password, opts)
 	if err != nil {
 		return nil, err
 	}
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	policy := opts.RetryPolicy()
+	var pool *pgxpool.Pool
+	err = Retry(ctx, policy, func() error {
+		p, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			return fmt.Errorf("connect: %w", err)
+		}
+		if err := p.Ping(ctx); err != nil {
+			p.Close()
+			return fmt.Errorf("ping: %w", err)
+		}
+		if !opts.SkipMigrations {
+			if err := migrate(withQueryType(ctx, queryTypeMigration), p, migrationsFS()); err != nil {
+				p.Close()
+				return fmt.Errorf("migrate schema: %w", err)
+			}
+		}
+		pool = p
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("connect: %w", err)
+		return nil, err
 	}
-	if err := pool.Ping(ctx); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("ping: %w", err)
+	return &Store{pool: pool, timeouts: opts.Timeouts.normalized(), retryPolicy: policy}, nil
+}
+
+// OpenReadReplica connects to a replica without running migrations. The caller
+// is responsible for using this store only for reads.
+func OpenReadReplica(ctx context.Context, url, password string) (*Store, error) {
+	return OpenReadReplicaWithOptions(ctx, url, password, OpenOptions{})
+}
+
+// OpenReadReplicaWithOptions is OpenReadReplica with an explicit connection
+// retry policy. Migrations never run on a replica.
+func OpenReadReplicaWithOptions(ctx context.Context, url, password string, opts OpenOptions) (*Store, error) {
+	cfg, err := poolConfigWithOptions(url, password, opts)
+	if err != nil {
+		return nil, err
 	}
-	if err := migrate(ctx, pool, migrationsFS()); err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("migrate schema: %w", err)
+	policy := opts.RetryPolicy()
+	var pool *pgxpool.Pool
+	err = Retry(ctx, policy, func() error {
+		p, err := pgxpool.NewWithConfig(ctx, cfg)
+		if err != nil {
+			return fmt.Errorf("connect: %w", err)
+		}
+		if err := p.Ping(ctx); err != nil {
+			p.Close()
+			return fmt.Errorf("ping: %w", err)
+		}
+		pool = p
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return &Store{pool: pool}, nil
+	return &Store{pool: pool, timeouts: opts.Timeouts.normalized(), retryPolicy: policy}, nil
 }
 
 // poolConfig parses DATABASE_URL and applies the secrets-backend password, if
 // any, before the pool connects.
 func poolConfig(url, password string) (*pgxpool.Config, error) {
+	return poolConfigWithOptions(url, password, OpenOptions{})
+}
+
+func poolConfigWithOptions(url, password string, opts OpenOptions) (*pgxpool.Config, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("parse database url: %w", err)
@@ -153,7 +288,19 @@ func poolConfig(url, password string) (*pgxpool.Config, error) {
 	}
 	// Timestamps leave the API in UTC regardless of the server's zone.
 	cfg.ConnConfig.RuntimeParams["timezone"] = "UTC"
+	cfg.ConnConfig.Tracer = queryTimeoutTracer{timeouts: opts.Timeouts.normalized()}
+	if opts.MaxConns > 0 {
+		cfg.MaxConns = opts.MaxConns
+	}
+	if opts.MaxConnIdleTime > 0 {
+		cfg.MaxConnIdleTime = opts.MaxConnIdleTime
+	}
 	return cfg, nil
+}
+
+// measureQuery times one storage operation; call the returned function when it
+// ends.
+
 func measureQuery(op string) func() {
 	start := time.Now()
 	return func() {
@@ -163,9 +310,76 @@ func measureQuery(op string) func() {
 
 func (s *Store) Close() { s.pool.Close() }
 
+// StartMaintenance runs periodic vacuum and analyze in background goroutines
+// when their intervals are positive. Callers should cancel ctx on shutdown.
+func (s *Store) StartMaintenance(ctx context.Context, vacuumInterval, analyzeInterval time.Duration) {
+	if vacuumInterval > 0 {
+		go s.runVacuum(ctx, vacuumInterval)
+	}
+	if analyzeInterval > 0 {
+		go s.runAnalyze(ctx, analyzeInterval)
+	}
+}
+
+func (s *Store) runVacuum(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			ctxTimeout, cancel := context.WithTimeout(ctx, 30*time.Minute)
+			_ = s.Vacuum(ctxTimeout)
+			cancel()
+		}
+	}
+}
+
+func (s *Store) runAnalyze(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			ctxTimeout, cancel := context.WithTimeout(ctx, 10*time.Minute)
+			_ = s.Analyze(ctxTimeout)
+			cancel()
+		}
+	}
+}
+
+// VacuumAll runs a full database VACUUM without table restrictions. Vacuuming
+// named tables goes through Vacuum, which only accepts the retention tables.
+func (s *Store) VacuumAll(ctx context.Context) error {
+	defer measureQuery("vacuum")()
+	_, err := s.pool.Exec(ctx, "VACUUM")
+	return err
+}
+
+// Analyze runs ANALYZE on the database to update planner statistics.
+func (s *Store) Analyze(ctx context.Context) error {
+	defer measureQuery("analyze")()
+	_, err := s.pool.Exec(ctx, "ANALYZE")
+	return err
+}
+
 func (s *Store) Ping(ctx context.Context) error {
 	defer measureQuery("ping")()
-	return s.pool.Ping(ctx)
+	timeout := s.timeouts.Ping
+	if timeout <= 0 {
+		timeout = DefaultQueryTimeouts().Ping
+	}
+	return Retry(ctx, s.retryPolicy, func() error {
+		pingCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		if err := s.pool.Ping(pingCtx); err != nil {
+			return fmt.Errorf("ping: %w", err)
+		}
+		return nil
+	})
 }
 
 // ---- ingest cursor --------------------------------------------------------
@@ -219,8 +433,6 @@ func (s *Store) Progress(ctx context.Context, name string) (Progress, error) {
 // transaction: raw holds every event in the page, decoded or not, and events
 // the decoded ones. A page delivered twice stores each raw event once.
 func (s *Store) ApplyEvents(ctx context.Context, name, cursor string, ledger uint32, raw []soroban.RawEvent, events []any) error {
-// ApplyEvents writes decoded events and advances the cursor in one transaction.
-func (s *Store) ApplyEvents(ctx context.Context, name, cursor string, ledger uint32, events []any) error {
 	defer measureQuery("apply_events")()
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -235,14 +447,35 @@ func (s *Store) ApplyEvents(ctx context.Context, name, cursor string, ledger uin
 	}
 	// Only events this transaction actually wrote are published: a replayed
 	// page after a reconnect must not re-send events subscribers already saw.
+	// processed_events turns a replayed page into a no-op before the typed
+	// tables are touched, so a restart from an older cursor skips work too.
 	written := make([]any, 0, len(events))
+	applied := 0
 	for _, ev := range events {
+		fresh, err := markEventProcessed(ctx, tx, ev)
+		if err != nil {
+			return err
+		}
+		if !fresh {
+			// A decoder upgrade can add a field to an already-processed event
+			// (the reserve proof hash). Filling it in is a single UPDATE and
+			// keeps the rest of the duplicate event skipped.
+			if e, ok := ev.(soroban.ReservePosted); ok {
+				if err := saveProofHash(ctx, tx, e); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		applied++
 		inserted, err := applyEvent(ctx, tx, ev)
 		if err != nil {
 			return err
 		}
 		if inserted {
-			written = append(written, ev)
+			if _, failed := ev.(soroban.FailedEvent); !failed {
+				written = append(written, ev)
+			}
 		}
 	}
 	// GREATEST keeps the recorded event position monotonic, so a page that
@@ -276,8 +509,22 @@ func (s *Store) ApplyEvents(ctx context.Context, name, cursor string, ledger uin
 	if err != nil {
 		return fmt.Errorf("save cursor: %w", err)
 	}
+	if applied > 0 {
+		if err := refreshLatestCoverage(ctx, tx); err != nil {
+			return err
+		}
+		// #273: excess coverage is derived from the figures this batch just
+		// wrote, so it is captured here rather than recomputed at read time,
+		// where a later snapshot would already have replaced them.
+		if err := captureSurplus(ctx, tx, events); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
+	}
+	if len(written) > 0 {
+		s.invalidateCoverageCache(ctx)
 	}
 	if s.Publisher != nil && len(written) > 0 {
 		s.Publisher.Publish(written)
@@ -285,20 +532,67 @@ func (s *Store) ApplyEvents(ctx context.Context, name, cursor string, ledger uin
 	return nil
 }
 
+// markEventProcessed records ev in processed_events and reports whether it was
+// new. A duplicate event is skipped before applyEvent runs.
+func markEventProcessed(ctx context.Context, tx pgx.Tx, ev any) (bool, error) {
+	m, ok := ev.(soroban.WithMeta)
+	if !ok {
+		return true, nil
+	}
+	meta := m.EventMeta()
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO processed_events (event_id, event_type, ledger)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (event_id) DO NOTHING`,
+		meta.ID, eventType(ev), int64(meta.Ledger))
+	if err != nil {
+		return false, fmt.Errorf("mark event %s processed: %w", meta.ID, err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// eventType is the event struct name, such as supply_posted, for diagnostics.
+func eventType(ev any) string {
+	name := fmt.Sprintf("%T", ev)
+	name = strings.TrimPrefix(name, "soroban.")
+	return name
+}
+
+// IsEventProcessed reports whether ingestion has already applied the event.
+func (s *Store) IsEventProcessed(ctx context.Context, eventID string) (bool, error) {
+	var ok bool
+	if err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM processed_events WHERE event_id = $1)`, eventID,
+	).Scan(&ok); err != nil {
+		return false, fmt.Errorf("check processed event %s: %w", eventID, err)
+	}
+	return ok, nil
+}
+
 func saveRawEvent(ctx context.Context, tx pgx.Tx, r soroban.RawEvent) error {
 	var closedAt *time.Time
 	if !r.ClosedAt.IsZero() {
 		closedAt = &r.ClosedAt
 	}
-	topics := r.TopicXDR
-	if topics == nil {
-		topics = []string{}
+	payloadID, err := rawEventPayloadID(ctx, tx, r)
+	if err != nil {
+		return err
 	}
-	_, err := tx.Exec(ctx, `
-		INSERT INTO raw_events (id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	// #283: the event is stamped with the code epoch it falls in, if the
+	// indexer knows one; otherwise the code stays NULL rather than guessed.
+	_, err = tx.Exec(ctx, `
+		INSERT INTO raw_events
+		  (id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr, protocol_version, payload_id,
+		   contract_wasm_hash, contract_version)
+		SELECT $1, $2, $3, $4, $5, NULL, NULL, $6, $7, e.wasm_hash, e.version
+		FROM (SELECT 1) AS one
+		LEFT JOIN LATERAL (
+		    SELECT wasm_hash, version FROM contract_code_epochs
+		    WHERE contract = $2 AND starts_after < $1
+		    ORDER BY starts_after DESC LIMIT 1
+		) e ON true
 		ON CONFLICT (id) DO NOTHING`,
-		r.ID, r.Contract, int64(r.Ledger), closedAt, r.TxHash, topics, r.ValueXDR)
+		r.ID, r.Contract, int64(r.Ledger), closedAt, r.TxHash, r.ProtocolVersion, payloadID)
 	if err != nil {
 		return fmt.Errorf("save raw event %s: %w", r.ID, err)
 	}
@@ -322,7 +616,7 @@ type ReplayStats struct {
 //
 // An event the decoder rejects stops the replay with its id; the batches
 // before it stay applied.
-func (s *Store) ReplayRawEvents(ctx context.Context, batchSize int) (ReplayStats, error) {
+func (s *Store) ReplayRawEvents(ctx context.Context, batchSize int, filter soroban.EventFilter) (ReplayStats, error) {
 	if batchSize <= 0 {
 		batchSize = 500
 	}
@@ -338,7 +632,7 @@ func (s *Store) ReplayRawEvents(ctx context.Context, batchSize int) (ReplayStats
 		}
 		decoded := make([]any, 0, len(batch))
 		for _, r := range batch {
-			ev, err := soroban.Decode(r.Info())
+			ev, err := filter.Decode(r.Info())
 			if err != nil {
 				return stats, fmt.Errorf("replay: %w", err)
 			}
@@ -358,19 +652,30 @@ func (s *Store) ReplayRawEvents(ctx context.Context, batchSize int) (ReplayStats
 // rawEventsAfter returns up to limit raw events with ids after the given one,
 // in id order. RPC event ids are zero-padded, so id order is chain order.
 func (s *Store) rawEventsAfter(ctx context.Context, after string, limit int) ([]soroban.RawEvent, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, contract, ledger, closed_at, tx_hash, topics_xdr, value_xdr
-		FROM raw_events WHERE id > $1 ORDER BY id LIMIT $2`, after, limit)
+	rows, err := s.pool.Query(ctx, selectRawEvents+`
+		WHERE e.id > $1 ORDER BY e.id LIMIT $2`, after, limit)
 	if err != nil {
 		return nil, fmt.Errorf("read raw events: %w", err)
 	}
+	return scanRawEvents(rows)
+}
+
+// selectRawEvents reads raw events (e) with their payloads (p), in the columns
+// scanRawEvents expects.
+const selectRawEvents = `
+	SELECT e.id, e.contract, e.ledger, e.closed_at, e.tx_hash,
+	       p.topics_xdr, p.value_xdr, e.protocol_version
+	FROM raw_events e
+	JOIN raw_event_payloads p ON p.id = e.payload_id`
+
+func scanRawEvents(rows pgx.Rows) ([]soroban.RawEvent, error) {
 	defer rows.Close()
 	var out []soroban.RawEvent
 	for rows.Next() {
 		var r soroban.RawEvent
 		var ledger int64
 		var closedAt *time.Time
-		if err := rows.Scan(&r.ID, &r.Contract, &ledger, &closedAt, &r.TxHash, &r.TopicXDR, &r.ValueXDR); err != nil {
+		if err := rows.Scan(&r.ID, &r.Contract, &ledger, &closedAt, &r.TxHash, &r.TopicXDR, &r.ValueXDR, &r.ProtocolVersion); err != nil {
 			return nil, fmt.Errorf("read raw events: %w", err)
 		}
 		r.Ledger = uint32(ledger)
@@ -382,24 +687,66 @@ func (s *Store) rawEventsAfter(ctx context.Context, after string, limit int) ([]
 	return out, rows.Err()
 }
 
+// SuspendReporter records an indexer-local suspension until until. It does not
+// change the reporter's on-chain registration or the contract's coverage.
+func (s *Store) SuspendReporter(ctx context.Context, address string, until time.Time) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin suspend reporter: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO reporter_suspensions (address, suspended_until)
+		SELECT address, $2 FROM reporters
+		WHERE address = $1 AND active = true
+		ON CONFLICT (address) DO UPDATE
+		SET suspended_until = EXCLUDED.suspended_until, updated_at = now()`,
+		address, until.UTC())
+	if err != nil {
+		return fmt.Errorf("suspend reporter: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	if err := recordAudit(ctx, tx, "", "reporter.suspend", "reporter", address,
+		map[string]any{"suspended_until": until.UTC()}); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit suspend reporter: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) applyDecoded(ctx context.Context, events []any) error {
+	if len(events) == 0 {
+		return nil
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	for _, ev := range events {
-		if err := applyEvent(ctx, tx, ev); err != nil {
+		if _, err := applyEvent(ctx, tx, ev); err != nil {
 			return err
-	// Keep the materialised latest coverage in step with the rows this batch
-	// just wrote. The refresh is inside the transaction, so readers see the
-	// old view until the new rows are committed, never a half-applied batch.
-	if len(events) > 0 {
-		if _, err := tx.Exec(ctx, `REFRESH MATERIALIZED VIEW latest_coverage`); err != nil {
-			return fmt.Errorf("refresh latest_coverage: %w", err)
 		}
 	}
+	if err := refreshLatestCoverage(ctx, tx); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
+}
+
+// refreshLatestCoverage keeps the materialised latest coverage in step with
+// the rows a batch just wrote. It runs inside the batch's transaction, so
+// readers see the old view until the new rows are committed, never a
+// half-applied batch.
+func refreshLatestCoverage(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, `REFRESH MATERIALIZED VIEW latest_coverage`); err != nil {
+		return fmt.Errorf("refresh latest_coverage: %w", err)
+	}
+	return nil
 }
 
 // RefreshLatestCoverage rebuilds the materialised view directly. Ingestion
@@ -409,62 +756,76 @@ func (s *Store) RefreshLatestCoverage(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, `REFRESH MATERIALIZED VIEW latest_coverage`); err != nil {
 		return fmt.Errorf("refresh latest_coverage: %w", err)
 	}
+	s.invalidateCoverageCache(ctx)
 	return nil
 }
 
-func applyEvent(ctx context.Context, tx pgx.Tx, ev any) error {
-// applyEvent writes one decoded event and reports whether it was new, so a
-// re-ingested page is not fanned out a second time.
+// applyEvent writes one decoded event and reports whether it changed a row, so
+// a re-ingested page is not fanned out a second time.
 func applyEvent(ctx context.Context, tx pgx.Tx, ev any) (bool, error) {
 	var tag pgconn.CommandTag
 	var err error
 	switch e := ev.(type) {
+	case soroban.FailedEvent:
+		if err := applyFailedEvent(ctx, tx, e); err != nil {
+			return false, err
+		}
+		return true, nil
+	case soroban.ReportDisputed:
+		tag, err = applyReportDisputed(ctx, tx, e)
+	case soroban.DisputeResolved:
+		tag, err = applyDisputeResolved(ctx, tx, e)
+	case soroban.BondLocked:
+		tag, err = applyBondLocked(ctx, tx, e)
+	case soroban.BondReleased:
+		tag, err = applyBondReleased(ctx, tx, e)
+	case soroban.AssetGroupSet:
+		tag, err = applyAssetGroupSet(ctx, tx, e)
+	case soroban.AssetGroupRemoved:
+		tag, err = applyAssetGroupRemoved(ctx, tx, e)
+	case soroban.GroupCoverageUpdated:
+		tag, err = applyGroupCoverage(ctx, tx, e)
 	case soroban.AssetListed:
 		tag, err = tx.Exec(ctx, `
 			INSERT INTO assets (sac, code, issuer, listed_ledger, listed_at, event_id)
 			VALUES ($1, $2, $3, $4, $5, $6)
 			ON CONFLICT (sac) DO NOTHING`,
 			e.SAC, e.Code, e.Issuer, int64(e.Ledger), e.ClosedAt, e.ID)
+	case soroban.AssetAliased, soroban.AssetTagsUpdated, soroban.AssetFrozen, soroban.AssetUnfrozen:
+		// Succession, tags and freezes (asset_state.go).
+		tag, err = applyAssetEvent(ctx, tx, ev)
 	case soroban.SupplyPosted:
-		tag, err = tx.Exec(ctx, `
-			INSERT INTO supply_snapshots
-			  (event_id, sac, amount, at_ledger, breakdown_hash, poster, posted_ledger, posted_at, tx_hash, source)
-			VALUES ($1, $2, $3::numeric, $4, $5, $6, $7, $8, $9, 'event')
-			ON CONFLICT (event_id) DO NOTHING`,
-			e.ID, e.SAC, e.Amount.String(), int64(e.AtLedger), e.BreakdownHash, e.Poster,
-			int64(e.Ledger), e.ClosedAt, e.TxHash)
+		tag, err = insertSupplySnapshot(ctx, tx, e, "event")
 		if err == nil {
 			err = confirmBreakdown(ctx, tx, e.SAC, e.BreakdownHash)
 		}
 	case soroban.ReservePosted:
 		tag, err = tx.Exec(ctx, `
 			INSERT INTO reserve_reports
-			  (event_id, sac, tier, amount, as_of, reporter, doc_hash, doc_uri, posted_ledger, posted_at, tx_hash, source)
-			VALUES ($1, $2, $3, $4::numeric, $5, $6, $7, $8, $9, $10, $11, 'event')
-			ON CONFLICT (event_id) DO NOTHING`,
+			  (event_id, sac, tier, amount, as_of, reporter, doc_hash, doc_uri, posted_ledger, posted_at, tx_hash, source, protocol_version)
+			SELECT $1, $2, $3, $4::numeric, $5, $6, $7, $8, $9, $10, $11, 'event', $12
+			WHERE NOT EXISTS (SELECT 1 FROM reserve_reports WHERE event_id = $1)
+			ON CONFLICT (event_id, posted_at) DO NOTHING`,
 			e.ID, e.SAC, int16(e.Tier), e.Amount.String(), e.AsOf, e.Reporter, e.DocHash, e.DocURI,
-			int64(e.Ledger), e.ClosedAt, e.TxHash)
+			int64(e.Ledger), e.ClosedAt, e.TxHash, e.ProtocolVersion)
 	case soroban.ReporterSet:
-		// The ledger check keeps a replayed historical event from overwriting
-		// a newer registration or revocation. Normal ingestion is ordered, so
-		// it always passes.
-		_, err = tx.Exec(ctx, `
-			INSERT INTO reporters (address, role, name, display_name, active, updated_ledger, updated_at)
-			VALUES ($1, $2, $3, NULL, true, $4, $5)
+		// The order check keeps a replayed historical event from overwriting a
+		// newer registration or revocation; event ids break ties within a
+		// ledger. Normal ingestion is ordered, so it always passes.
 		tag, err = tx.Exec(ctx, `
-			INSERT INTO reporters (address, role, name, active, updated_ledger, updated_at)
-			VALUES ($1, $2, $3, true, $4, $5)
+			INSERT INTO reporters (address, role, name, display_name, active, updated_ledger, updated_at, updated_event_id)
+			VALUES ($1, $2, $3, NULL, true, $4, $5, $6)
 			ON CONFLICT (address) DO UPDATE
-			SET role = EXCLUDED.role, name = EXCLUDED.name, active = true,
-			    updated_ledger = EXCLUDED.updated_ledger, updated_at = EXCLUDED.updated_at
-			WHERE reporters.updated_ledger <= EXCLUDED.updated_ledger`,
 			SET role = EXCLUDED.role, name = EXCLUDED.name, active = true, deleted_at = NULL,
-			    updated_ledger = EXCLUDED.updated_ledger, updated_at = EXCLUDED.updated_at`,
-			e.Reporter, int16(e.Role), e.Name, int64(e.Ledger), e.ClosedAt)
+			    updated_ledger = EXCLUDED.updated_ledger, updated_at = EXCLUDED.updated_at,
+			    updated_event_id = EXCLUDED.updated_event_id
+			WHERE (EXCLUDED.updated_ledger, EXCLUDED.updated_event_id) >=
+			      (reporters.updated_ledger, reporters.updated_event_id)`,
+			e.Reporter, int16(e.Role), e.Name, int64(e.Ledger), e.ClosedAt, e.ID)
 	case soroban.ReporterMetadataUpdated:
 		// An inactive placeholder lets reconciliation recover registration details
 		// when the corresponding reporter_set event has aged out of RPC retention.
-		_, err = tx.Exec(ctx, `
+		tag, err = tx.Exec(ctx, `
 			INSERT INTO reporters
 			  (address, role, name, display_name, website_uri, contact_hash, active, updated_ledger, updated_at)
 			VALUES ($1, 0, '', $2, $3, $4, false, $5, $6)
@@ -476,37 +837,50 @@ func applyEvent(ctx context.Context, tx pgx.Tx, ev any) (bool, error) {
 			    updated_at = EXCLUDED.updated_at`,
 			e.Reporter, e.DisplayName, e.WebsiteURI, e.ContactHash, int64(e.Ledger), e.ClosedAt)
 	case soroban.ReporterRevoked:
-		tag, err = tx.Exec(ctx, `
-			UPDATE reporters SET active = false, updated_ledger = $2, updated_at = $3
-			WHERE address = $1 AND updated_ledger <= $2`,
 		// A revocation is a soft delete: the row stays so the reports the
 		// reporter posted still name an address the API can resolve.
-		_, err = tx.Exec(ctx, `
-			UPDATE reporters SET active = false, deleted_at = $3, updated_ledger = $2, updated_at = $3
-			WHERE address = $1`,
-			e.Reporter, int64(e.Ledger), e.ClosedAt)
-	case soroban.ThresholdsUpdated:
-		// ThresholdsUpdated is acknowledged idempotently; no-op if no schema table yet
-		return nil
-			INSERT INTO reporters (address, role, name, active, updated_ledger, updated_at, updated_event_id)
-			VALUES ($1, $2, $3, true, $4, $5, $6)
-			ON CONFLICT (address) DO UPDATE
-			SET role = EXCLUDED.role, name = EXCLUDED.name, active = true,
-			    updated_ledger = EXCLUDED.updated_ledger, updated_at = EXCLUDED.updated_at,
-			    updated_event_id = EXCLUDED.updated_event_id
-			WHERE (EXCLUDED.updated_ledger, EXCLUDED.updated_event_id) >=
-			      (reporters.updated_ledger, reporters.updated_event_id)`,
-			e.Reporter, int16(e.Role), e.Name, int64(e.Ledger), e.ClosedAt, e.ID)
-	case soroban.ReporterRevoked:
-		_, err = tx.Exec(ctx, `
-			UPDATE reporters SET active = false, updated_ledger = $2, updated_at = $3,
+		tag, err = tx.Exec(ctx, `
+			UPDATE reporters SET active = false, deleted_at = $3, updated_ledger = $2, updated_at = $3,
 			    updated_event_id = $4
 			WHERE address = $1
 			  AND (updated_ledger, updated_event_id) <= ($2, $4)`,
 			e.Reporter, int64(e.Ledger), e.ClosedAt, e.ID)
+	case soroban.StakeChanged:
+		// Strictly newer only: a replayed event must not undo a correction the
+		// reconciler has made since.
+		tag, err = tx.Exec(ctx, `
+			INSERT INTO reporter_stakes (address, stake, updated_ledger, updated_event_id, updated_at, source)
+			VALUES ($1, $2::numeric, $3, $4, $5, 'event')
+			ON CONFLICT (address) DO UPDATE
+			SET stake = EXCLUDED.stake, updated_ledger = EXCLUDED.updated_ledger,
+			    updated_event_id = EXCLUDED.updated_event_id, updated_at = EXCLUDED.updated_at,
+			    source = EXCLUDED.source
+			WHERE (EXCLUDED.updated_ledger, EXCLUDED.updated_event_id) >
+			      (reporter_stakes.updated_ledger, reporter_stakes.updated_event_id)`,
+			e.Reporter, e.NewStake.String(), int64(e.Ledger), e.ID, e.ClosedAt)
+	case soroban.ThresholdsUpdated:
+		// Acknowledged idempotently; there is no table for it yet.
+		return false, nil
+	case soroban.UpgradeProposed:
+		tag, err = applyUpgradeProposed(ctx, tx, e)
+	case soroban.UpgradeExecuted:
+		tag, err = applyUpgradeExecuted(ctx, tx, e)
+	case soroban.UpgradeCancelled:
+		tag, err = applyUpgradeCancelled(ctx, tx, e)
 	}
 	if err != nil {
 		return false, fmt.Errorf("apply %T: %w", ev, err)
+	}
+	if e, ok := ev.(soroban.ReservePosted); ok {
+		if err := saveProofHash(ctx, tx, e); err != nil {
+			return false, err
+		}
+		// #284: the diversity row always includes the newest report.
+		if tag.RowsAffected() > 0 {
+			if err := refreshDiversity(ctx, tx, e.SAC); err != nil {
+				return false, err
+			}
+		}
 	}
 	return tag.RowsAffected() > 0, nil
 }
@@ -567,8 +941,8 @@ func (s *Store) EventsSince(ctx context.Context, eventID string, limit int) ([]a
 
 	rows, err = s.pool.Query(ctx, `
 		SELECT event_id, sac, amount::text, at_ledger, breakdown_hash, poster,
-		       posted_ledger, posted_at, tx_hash
-		FROM supply_snapshots
+		       posted_ledger, posted_at, tx_hash, protocol_version
+		FROM supply_snapshot_values
 		WHERE event_id > $1 AND source = 'event'
 		ORDER BY event_id COLLATE "C" LIMIT $2`, eventID, limit)
 	if err != nil {
@@ -579,11 +953,14 @@ func (s *Store) EventsSince(ctx context.Context, eventID string, limit int) ([]a
 		var amount string
 		var atLedger, postedLedger int64
 		if err := rows.Scan(&e.ID, &e.SAC, &amount, &atLedger, &e.BreakdownHash, &e.Poster,
-			&postedLedger, &e.ClosedAt, &e.TxHash); err != nil {
+			&postedLedger, &e.ClosedAt, &e.TxHash, &e.ProtocolVersion); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("scan supply event: %w", err)
 		}
-		e.Amount = mustBig(amount)
+		if e.Amount, err = parseAmount(amount); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("supply event %s: %w", e.ID, err)
+		}
 		e.AtLedger = uint32(atLedger)
 		e.Ledger = uint32(postedLedger)
 		e.ClosedAt = e.ClosedAt.UTC()
@@ -596,7 +973,7 @@ func (s *Store) EventsSince(ctx context.Context, eventID string, limit int) ([]a
 
 	rows, err = s.pool.Query(ctx, `
 		SELECT event_id, sac, tier, amount::text, as_of, reporter, doc_hash, doc_uri,
-		       posted_ledger, posted_at, tx_hash
+		       posted_ledger, posted_at, tx_hash, protocol_version
 		FROM reserve_reports
 		WHERE event_id > $1 AND source = 'event'
 		ORDER BY event_id COLLATE "C" LIMIT $2`, eventID, limit)
@@ -609,12 +986,15 @@ func (s *Store) EventsSince(ctx context.Context, eventID string, limit int) ([]a
 		var amount string
 		var postedLedger int64
 		if err := rows.Scan(&e.ID, &e.SAC, &tier, &amount, &e.AsOf, &e.Reporter, &e.DocHash,
-			&e.DocURI, &postedLedger, &e.ClosedAt, &e.TxHash); err != nil {
+			&e.DocURI, &postedLedger, &e.ClosedAt, &e.TxHash, &e.ProtocolVersion); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("scan reserve event: %w", err)
 		}
 		e.Tier = uint32(tier)
-		e.Amount = mustBig(amount)
+		if e.Amount, err = parseAmount(amount); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("reserve event %s: %w", e.ID, err)
+		}
 		e.Ledger = uint32(postedLedger)
 		e.ClosedAt = e.ClosedAt.UTC()
 		e.AsOf = e.AsOf.UTC()
@@ -759,22 +1139,32 @@ func (s *Store) GetAsset(ctx context.Context, sac string) (coverage.Asset, error
 	return a, err
 }
 
-func (s *Store) SupplyHistory(ctx context.Context, sac string, limit int, before *uint32) ([]coverage.Supply, *uint32, error) {
-	var beforeArg any
-	if before != nil {
-		v := int64(*before)
-		beforeArg = &v
+// GetAssets returns the listed assets among sacs, in no particular order.
+func (s *Store) GetAssets(ctx context.Context, sacs []string) ([]coverage.Asset, error) {
+	defer measureQuery("get_assets")()
+	rows, err := s.pool.Query(ctx, `SELECT `+assetCols+` FROM assets WHERE sac = ANY($1)`, sacs)
+	if err != nil {
+		return nil, fmt.Errorf("query assets: %w", err)
 	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT amount::text, at_ledger, posted_at, breakdown_hash, poster, tx_hash, source
-		FROM supply_snapshots WHERE sac = $1
-		  AND ($2::bigint IS NULL OR at_ledger < $2)
-		ORDER BY at_ledger DESC, event_id DESC
-		LIMIT $3`, sac, beforeArg, limit+1)
+	defer rows.Close()
+	var out []coverage.Asset
+	for rows.Next() {
+		a, err := scanAsset(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan asset: %w", err)
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read assets: %w", err)
+	}
+	return out, nil
+}
+
 func (s *Store) SupplyHistory(ctx context.Context, sac string, limit int) ([]coverage.Supply, error) {
 	return s.querySupplies(ctx, `
-		SELECT amount::text, at_ledger, posted_at, breakdown_hash, poster, tx_hash, source
-		FROM supply_snapshots WHERE sac = $1
+		SELECT amount::text, at_ledger, posted_at, breakdown_hash, poster, tx_hash, source, protocol_version
+		FROM supply_snapshot_values WHERE sac = $1
 		ORDER BY at_ledger DESC LIMIT $2`, sac, limit)
 }
 
@@ -794,15 +1184,15 @@ func (s *Store) SeriesSupply(ctx context.Context, sac string, from, to time.Time
 		        LIMIT 1
 		    ) latest_before
 		)
-		SELECT amount::text, at_ledger, posted_at, breakdown_hash, poster, tx_hash, source
-		FROM supply_snapshots WHERE event_id IN (SELECT event_id FROM needed)
+		SELECT amount::text, at_ledger, posted_at, breakdown_hash, poster, tx_hash, source, protocol_version
+		FROM supply_snapshot_values WHERE event_id IN (SELECT event_id FROM needed)
 		ORDER BY posted_at, at_ledger`, sac, from, to)
 }
 
 func (s *Store) querySupplies(ctx context.Context, sql string, args ...any) ([]coverage.Supply, error) {
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer rows.Close()
 	var out []coverage.Supply
@@ -810,27 +1200,18 @@ func (s *Store) querySupplies(ctx context.Context, sql string, args ...any) ([]c
 		var sp coverage.Supply
 		var amount string
 		var ledger int64
-		if err := rows.Scan(&amount, &ledger, &sp.PostedAt, &sp.BreakdownHash, &sp.Poster, &sp.TxHash, &sp.Source); err != nil {
-			return nil, nil, err
+		if err := rows.Scan(&amount, &ledger, &sp.PostedAt, &sp.BreakdownHash, &sp.Poster, &sp.TxHash, &sp.Source, &sp.ProtocolVersion); err != nil {
+			return nil, err
 		}
 		n, err := parseAmount(amount)
 		if err != nil {
-			return nil, fmt.Errorf("supply snapshot for %s at ledger %d: %w", sac, ledger, err)
+			return nil, fmt.Errorf("supply snapshot at ledger %d: %w", ledger, err)
 		}
 		sp.Amount = n
 		sp.Ledger = uint32(ledger)
 		out = append(out, sp)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, err
-	}
-	var nextBefore *uint32
-	if len(out) == limit+1 {
-		out = out[:limit]
-		v := out[limit-1].Ledger
-		nextBefore = &v
-	}
-	return out, nextBefore, nil
+	return out, rows.Err()
 }
 
 func (s *Store) SupplyHistoryCount(ctx context.Context, sac string) (int64, error) {
@@ -842,21 +1223,22 @@ func (s *Store) SupplyHistoryCount(ctx context.Context, sac string) (int64, erro
 }
 
 // LatestSupply returns nil when nothing has been posted.
-func (s *Store) LatestSupply(ctx context.Context, sac string) (*coverage.Supply, error) {
-	h, _, err := s.SupplyHistory(ctx, sac, 1, nil)
+func (s *Store) latestSupplyDB(ctx context.Context, sac string) (*coverage.Supply, error) {
 	defer measureQuery("latest_supply")()
 	var sp coverage.Supply
 	var amount string
 	var ledger int64
 	err := s.pool.QueryRow(ctx, `
 		SELECT supply_amount::text, supply_ledger, supply_posted_at,
-		       breakdown_hash, poster, supply_tx_hash, supply_source
+		       breakdown_hash, poster, supply_tx_hash, supply_source, supply_protocol_version
 		FROM latest_coverage
 		WHERE sac = $1 AND supply_amount IS NOT NULL
 		LIMIT 1`, sac).
-		Scan(&amount, &ledger, &sp.PostedAt, &sp.BreakdownHash, &sp.Poster, &sp.TxHash, &sp.Source)
+		Scan(&amount, &ledger, &sp.PostedAt, &sp.BreakdownHash, &sp.Poster, &sp.TxHash, &sp.Source, &sp.ProtocolVersion)
 	if err == nil {
-		sp.Amount = mustBig(amount)
+		if sp.Amount, err = parseAmount(amount); err != nil {
+			return nil, fmt.Errorf("latest supply for %s: %w", sac, err)
+		}
 		sp.Ledger = uint32(ledger)
 		return &sp, nil
 	}
@@ -874,15 +1256,15 @@ func (s *Store) LatestSupply(ctx context.Context, sac string) (*coverage.Supply,
 }
 
 // LatestSupplies returns the newest supply snapshot for each requested SAC.
-func (s *Store) LatestSupplies(ctx context.Context, sacs []string) (map[string]*coverage.Supply, error) {
+func (s *Store) latestSuppliesDB(ctx context.Context, sacs []string) (map[string]*coverage.Supply, error) {
 	out := make(map[string]*coverage.Supply)
 	if len(sacs) == 0 {
 		return out, nil
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT DISTINCT ON (sac)
-		       sac, amount::text, at_ledger, posted_at, breakdown_hash, poster, tx_hash, source
-		FROM supply_snapshots
+		       sac, amount::text, at_ledger, posted_at, breakdown_hash, poster, tx_hash, source, protocol_version
+		FROM supply_snapshot_values
 		WHERE sac = ANY($1)
 		ORDER BY sac, at_ledger DESC`, sacs)
 	if err != nil {
@@ -894,7 +1276,7 @@ func (s *Store) LatestSupplies(ctx context.Context, sacs []string) (map[string]*
 		var sp coverage.Supply
 		var amount string
 		var ledger int64
-		if err := rows.Scan(&sac, &amount, &ledger, &sp.PostedAt, &sp.BreakdownHash, &sp.Poster, &sp.TxHash, &sp.Source); err != nil {
+		if err := rows.Scan(&sac, &amount, &ledger, &sp.PostedAt, &sp.BreakdownHash, &sp.Poster, &sp.TxHash, &sp.Source, &sp.ProtocolVersion); err != nil {
 			return nil, err
 		}
 		n, err := parseAmount(amount)
@@ -912,7 +1294,7 @@ func (s *Store) LatestSupplies(ctx context.Context, sacs []string) (map[string]*
 }
 
 // LatestReportsBySAC returns the newest report for each tier of each requested SAC.
-func (s *Store) LatestReportsBySAC(ctx context.Context, sacs []string) (map[string]map[uint32]coverage.Report, error) {
+func (s *Store) latestReportsBySACDB(ctx context.Context, sacs []string) (map[string]map[uint32]coverage.Report, error) {
 	out := make(map[string]map[uint32]coverage.Report)
 	if len(sacs) == 0 {
 		return out, nil
@@ -920,7 +1302,7 @@ func (s *Store) LatestReportsBySAC(ctx context.Context, sacs []string) (map[stri
 	rows, err := s.pool.Query(ctx, `
 		SELECT DISTINCT ON (sac, tier)
 		       sac, tier, amount::text, as_of, posted_at, reporter, doc_hash, doc_uri, tx_hash, source,
-		       COALESCE(doc_check, '')
+		       COALESCE(doc_check, ''), protocol_version
 		FROM reserve_reports
 		WHERE sac = ANY($1)
 		ORDER BY sac, tier, as_of DESC`, sacs)
@@ -933,7 +1315,7 @@ func (s *Store) LatestReportsBySAC(ctx context.Context, sacs []string) (map[stri
 		var r coverage.Report
 		var tier int16
 		var amount string
-		if err := rows.Scan(&sac, &tier, &amount, &r.AsOf, &r.PostedAt, &r.Reporter, &r.DocHash, &r.DocURI, &r.TxHash, &r.Source, &r.DocCheck); err != nil {
+		if err := rows.Scan(&sac, &tier, &amount, &r.AsOf, &r.PostedAt, &r.Reporter, &r.DocHash, &r.DocURI, &r.TxHash, &r.Source, &r.DocCheck, &r.ProtocolVersion); err != nil {
 			return nil, err
 		}
 		r.Tier = uint32(tier)
@@ -958,7 +1340,7 @@ func (s *Store) LatestReportsBySAC(ctx context.Context, sacs []string) (map[stri
 // so LIMIT stops the scan early instead of sorting the whole history.
 const reportHistorySQL = `
 	SELECT tier, amount::text, as_of, posted_at, reporter, doc_hash, doc_uri, tx_hash, source,
-	       COALESCE(doc_check, '')
+	       COALESCE(doc_check, ''), protocol_version
 	FROM reserve_reports WHERE sac = $1
 	ORDER BY posted_ledger DESC, as_of DESC LIMIT $2`
 
@@ -972,6 +1354,8 @@ func (s *Store) ReportHistoryCount(ctx context.Context, sac string) (int64, erro
 		return 0, fmt.Errorf("count report history: %w", err)
 	}
 	return total, nil
+}
+
 // AuditHistory returns event-backed coverage records in stable ledger order.
 // The event ID breaks ties for events emitted in the same ledger.
 func (s *Store) AuditHistory(ctx context.Context, sac string, after *AuditCursor, limit int) ([]AuditEvent, error) {
@@ -1029,10 +1413,10 @@ func (s *Store) AuditHistory(ctx context.Context, sac string, after *AuditCursor
 // instead of reading and sorting every report it has ever posted.
 const latestReportsSQL = `
 	SELECT r.tier, r.amount::text, r.as_of, r.posted_at, r.reporter, r.doc_hash, r.doc_uri, r.tx_hash, r.source,
-	       COALESCE(r.doc_check, '')
+	       COALESCE(r.doc_check, ''), r.protocol_version
 	FROM (VALUES (1::smallint), (2::smallint), (3::smallint)) AS wanted(tier)
 	CROSS JOIN LATERAL (
-		SELECT tier, amount, as_of, posted_at, reporter, doc_hash, doc_uri, tx_hash, source, doc_check
+		SELECT tier, amount, as_of, posted_at, reporter, doc_hash, doc_uri, tx_hash, source, doc_check, protocol_version
 		FROM reserve_reports
 		WHERE sac = $1 AND tier = wanted.tier
 		ORDER BY as_of DESC
@@ -1069,7 +1453,7 @@ func (s *Store) ReportExportPage(ctx context.Context, sac string, from, to *time
 		       r.amount::text, supply.amount::text
 		FROM reserve_reports r
 		LEFT JOIN LATERAL (
-		    SELECT amount FROM supply_snapshots
+		    SELECT amount FROM supply_snapshot_values
 		    WHERE sac = r.sac AND posted_at <= r.posted_at
 		    ORDER BY posted_at DESC, posted_ledger DESC, event_id DESC
 		    LIMIT 1
@@ -1134,46 +1518,100 @@ func (s *Store) SeriesReports(ctx context.Context, sac string, from, to time.Tim
 		    ) latest_before
 		)
 		SELECT tier, amount::text, as_of, posted_at, reporter, doc_hash, doc_uri, tx_hash, source,
-		       COALESCE(doc_check, '')
-		FROM reserve_reports WHERE event_id IN (SELECT event_id FROM needed)
+		       COALESCE(doc_check, ''), protocol_version
+		FROM reserve_reports
+		WHERE event_id IN (SELECT event_id FROM needed) AND posted_at <= $3
 		ORDER BY posted_at, as_of`, sac, from, to)
 }
 
 // LatestReports returns the newest report (by as_of) for each tier.
-func (s *Store) LatestReports(ctx context.Context, sac string) (map[uint32]coverage.Report, error) {
+func (s *Store) latestReportsDB(ctx context.Context, sac string) (map[uint32]coverage.Report, error) {
 	defer measureQuery("latest_reports")()
-	list, err := s.queryReports(ctx, `
-		SELECT tier, report_amount::text, as_of, report_posted_at, reporter,
-		       doc_hash, doc_uri, report_tx_hash, report_source,
-		       COALESCE(doc_check, '')
-		FROM latest_coverage
-		WHERE sac = $1 AND tier > 0
-		ORDER BY tier`, sac)
 	list, err := s.queryReports(ctx, latestReportsSQL, sac)
 	if err != nil {
 		return nil, err
 	}
-	// An unlisted asset is absent from the view even if reports exist for it.
-	// Fall back to the table so behaviour matches the pre-view API.
-	if len(list) == 0 {
-		var exists bool
-		if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM latest_coverage WHERE sac = $1)`, sac).Scan(&exists); err != nil {
-			return nil, err
-		}
-		if !exists {
-			list, err = s.queryReports(ctx, `
-				SELECT DISTINCT ON (tier) tier, amount::text, as_of, posted_at, reporter, doc_hash, doc_uri, tx_hash, source,
-				                           COALESCE(doc_check, '')
-				FROM reserve_reports WHERE sac = $1
-				ORDER BY tier, as_of DESC`, sac)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
 	out := make(map[uint32]coverage.Report, len(list))
 	for _, r := range list {
 		out[r.Tier] = r
+	}
+	return out, nil
+}
+
+// AtRiskAssets returns assets whose coverage would be below minBps.
+// It uses a SQL-level bps comparison: reserves * 10000 / supply < minBps.
+// This is more efficient than fetching all assets and computing in Go.
+// The comparison: (reserves * 10000 / NULLIF(supply, 0)) < minBps
+func (s *Store) AtRiskAssets(ctx context.Context, minBps uint32) ([]coverage.Asset, error) {
+	const atRiskAssetsSQL = `SELECT a.sac, a.code, a.issuer, a.listed_ledger, a.listed_at FROM assets a WHERE EXISTS (SELECT 1 FROM supply_snapshots s WHERE s.sac = a.sac ORDER BY s.at_ledger DESC LIMIT 1) AND EXISTS (SELECT 1 FROM reserve_reports r WHERE r.sac = a.sac ORDER BY r.tier, r.as_of DESC LIMIT 1) AND CAST((SELECT r2.amount FROM reserve_reports r2 WHERE r2.sac = a.sac ORDER BY r2.tier, r2.as_of DESC LIMIT 1) AS numeric) * 10000 / NULLIF((SELECT s2.amount FROM supply_snapshots s2 WHERE s2.sac = a.sac ORDER BY s2.at_ledger DESC LIMIT 1), 0) < $1 ORDER BY a.code, a.issuer`
+	rows, err := s.pool.Query(ctx, atRiskAssetsSQL, minBps)
+	if err != nil {
+		return nil, fmt.Errorf("query at-risk assets: %w", err)
+	}
+	defer rows.Close()
+	var out []coverage.Asset
+	for rows.Next() {
+		var sac, code, issuer string
+		var listedLedger int64
+		if err := rows.Scan(&sac, &code, &issuer, &listedLedger); err != nil {
+			return nil, fmt.Errorf("scan at-risk asset: %w", err)
+		}
+		a := coverage.Asset{
+			SAC:           sac,
+			Code:          code,
+			Issuer:        issuer,
+			ListedLedger:  uint32(listedLedger),
+			ListedAt:      time.Time{},
+			Toml:          nil,
+			TomlCheckedAt: nil,
+			TomlError:     "",
+		}
+		out = append(out, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate at-risk assets: %w", err)
+	}
+	return out, nil
+}
+
+// ReporterReportRow is one reserve report posted by a reporter, as the
+// /v1/reporters/{address}/contributions endpoint needs it.
+type ReporterReportRow struct {
+	SAC      string
+	Tier     uint32
+	Amount   string
+	AsOf     time.Time
+	Reporter string
+	DocURI   string
+}
+
+// ReporterReports returns the reserve reports for a given reporter, ordered by
+// as_of date descending. This is used by the /v1/reporters/{address}/contributions
+// endpoint to list per-asset coverage shares.
+func (s *Store) ReporterReports(ctx context.Context, address string) ([]ReporterReportRow, error) {
+	defer measureQuery("reporter_reports")()
+	rows, err := s.pool.Query(ctx, `
+		SELECT sac, tier, amount::text, as_of, reporter, doc_uri
+		FROM reserve_reports WHERE reporter = $1
+		ORDER BY as_of DESC`, address)
+	if err != nil {
+		return nil, fmt.Errorf("query reporter reports: %w", err)
+	}
+	defer rows.Close()
+	var out []ReporterReportRow
+	for rows.Next() {
+		var r ReporterReportRow
+		var docURI *string
+		if err := rows.Scan(&r.SAC, &r.Tier, &r.Amount, &r.AsOf, &r.Reporter, &docURI); err != nil {
+			return nil, fmt.Errorf("scan reporter report: %w", err)
+		}
+		if docURI != nil {
+			r.DocURI = *docURI
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate reporter reports: %w", err)
 	}
 	return out, nil
 }
@@ -1201,9 +1639,13 @@ func (s *Store) LatestReporterReports(ctx context.Context) ([]ReporterLatestRepo
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate latest reporter reports: %w", err)
+	}
+	return out, nil
+}
+
 // BatchCoverage returns the latest supply and reserve reports for each SAC
 // using one query.
-func (s *Store) BatchCoverage(ctx context.Context, sacs []string) (map[string]CoverageData, error) {
+func (s *Store) batchCoverageDB(ctx context.Context, sacs []string) (map[string]CoverageData, error) {
 	out := make(map[string]CoverageData, len(sacs))
 	for _, sac := range sacs {
 		if _, ok := out[sac]; !ok {
@@ -1218,15 +1660,15 @@ func (s *Store) BatchCoverage(ctx context.Context, sacs []string) (map[string]Co
 		),
 		latest_supply AS (
 			SELECT DISTINCT ON (sac) sac, amount::text AS amount, at_ledger, posted_at,
-			       breakdown_hash, poster, tx_hash, source
-			FROM supply_snapshots
+			       breakdown_hash, poster, tx_hash, source, protocol_version
+			FROM supply_snapshot_values
 			WHERE sac = ANY($1::text[])
 			ORDER BY sac, at_ledger DESC
 		),
 		latest_reports AS (
 			SELECT DISTINCT ON (sac, tier) sac, tier, amount::text AS amount, as_of,
 			       posted_at, reporter, doc_hash, doc_uri, tx_hash, source,
-			       COALESCE(doc_check, '') AS doc_check
+			       COALESCE(doc_check, '') AS doc_check, protocol_version
 			FROM reserve_reports
 			WHERE sac = ANY($1::text[])
 			ORDER BY sac, tier, as_of DESC
@@ -1248,7 +1690,8 @@ func (s *Store) BatchCoverage(ctx context.Context, sacs []string) (map[string]Co
 		       COALESCE(latest_reports.doc_uri, ''),
 		       COALESCE(latest_reports.tx_hash, ''),
 		       COALESCE(latest_reports.source, ''),
-		       COALESCE(latest_reports.doc_check, '')
+		       COALESCE(latest_reports.doc_check, ''),
+		       latest_supply.protocol_version, latest_reports.protocol_version
 		FROM requested
 		LEFT JOIN latest_supply USING (sac)
 		LEFT JOIN latest_reports USING (sac)
@@ -1264,29 +1707,41 @@ func (s *Store) BatchCoverage(ctx context.Context, sacs []string) (map[string]Co
 		var tier int16
 		var reportAmount, reporter, docHash, docURI, reportTxHash, reportSource, docCheck string
 		var reportAsOf, reportPostedAt time.Time
+		var supplyVersion, reportVersion *string
 		if err := rows.Scan(
 			&sac, &supplyAmount, &supplyLedger, &supplyPostedAt, &breakdownHash, &poster, &supplyTxHash, &supplySource,
 			&tier, &reportAmount, &reportAsOf, &reportPostedAt, &reporter, &docHash, &docURI, &reportTxHash, &reportSource, &docCheck,
+			&supplyVersion, &reportVersion,
 		); err != nil {
 			return nil, fmt.Errorf("scan batch coverage: %w", err)
 		}
 
 		data := out[sac]
 		if supplyAmount != "" {
+			amount, err := parseAmount(supplyAmount)
+			if err != nil {
+				return nil, fmt.Errorf("latest supply for %s: %w", sac, err)
+			}
 			data.Supply = &coverage.Supply{
-				Amount:        mustBig(supplyAmount),
+				Amount:        amount,
 				Ledger:        uint32(supplyLedger),
 				PostedAt:      supplyPostedAt,
 				BreakdownHash: breakdownHash,
 				Poster:        poster,
 				TxHash:        supplyTxHash,
 				Source:        supplySource,
+
+				ProtocolVersion: supplyVersion,
 			}
 		}
 		if tier != 0 {
+			amount, err := parseAmount(reportAmount)
+			if err != nil {
+				return nil, fmt.Errorf("latest tier %d report for %s: %w", tier, sac, err)
+			}
 			data.Reports[uint32(tier)] = coverage.Report{
 				Tier:     uint32(tier),
-				Amount:   mustBig(reportAmount),
+				Amount:   amount,
 				AsOf:     reportAsOf,
 				PostedAt: reportPostedAt,
 				Reporter: reporter,
@@ -1295,6 +1750,8 @@ func (s *Store) BatchCoverage(ctx context.Context, sacs []string) (map[string]Co
 				TxHash:   reportTxHash,
 				Source:   reportSource,
 				DocCheck: docCheck,
+
+				ProtocolVersion: reportVersion,
 			}
 		}
 		out[sac] = data
@@ -1303,15 +1760,6 @@ func (s *Store) BatchCoverage(ctx context.Context, sacs []string) (map[string]Co
 		return nil, fmt.Errorf("iterate batch coverage: %w", err)
 	}
 	return out, nil
-// mustBig parses a NUMERIC column that the schema makes non-null. A value that
-// cannot be parsed is not silently dropped: it becomes zero, which coverage
-// reads as an empty reserve rather than as a healthy asset.
-func mustBig(s string) *big.Int {
-	n, ok := new(big.Int).SetString(s, 10)
-	if !ok {
-		return new(big.Int)
-	}
-	return n
 }
 
 func (s *Store) queryReports(ctx context.Context, sql string, args ...any) ([]coverage.Report, error) {
@@ -1325,7 +1773,7 @@ func (s *Store) queryReports(ctx context.Context, sql string, args ...any) ([]co
 		var r coverage.Report
 		var tier int16
 		var amount string
-		if err := rows.Scan(&tier, &amount, &r.AsOf, &r.PostedAt, &r.Reporter, &r.DocHash, &r.DocURI, &r.TxHash, &r.Source, &r.DocCheck); err != nil {
+		if err := rows.Scan(&tier, &amount, &r.AsOf, &r.PostedAt, &r.Reporter, &r.DocHash, &r.DocURI, &r.TxHash, &r.Source, &r.DocCheck, &r.ProtocolVersion); err != nil {
 			return nil, err
 		}
 		n, err := parseAmount(amount)
@@ -1339,23 +1787,23 @@ func (s *Store) queryReports(ctx context.Context, sql string, args ...any) ([]co
 	return out, rows.Err()
 }
 
-// Reporters returns every reporter in the registry, active or revoked, with the
-// strongest reserve-report tier they have posted and the number of distinct
-// assets and reports behind it. Filtering, sorting and paging are the API's job:
-// a registry is small, and the counts come from one grouped scan.
-func (s *Store) Reporters(ctx context.Context) ([]coverage.Reporter, error) {
-	defer measureQuery("reporters")()
-// Reporters returns the registered reporters. Soft-deleted rows, those the
-// registry revoked, are left out unless includeDeleted is set; the migration
-// that added deleted_at backfilled it for rows that were only inactive.
+// Reporters returns the registry's reporters, each with the strongest
+// reserve-report tier they have posted and the number of distinct assets and
+// reports behind it. Reporters the registry revoked are soft-deleted and left
+// out unless includeDeleted is set. Rows known only from a metadata event are
+// never returned: their registration has not been seen. Filtering, sorting and
+// paging are the API's job: a registry is small, and the counts come from one
+// grouped scan.
 func (s *Store) Reporters(ctx context.Context, includeDeleted bool) ([]coverage.Reporter, error) {
+	defer measureQuery("reporters")()
 	rows, err := s.pool.Query(ctx, `
-		SELECT address, role, name, COALESCE(display_name, name), website_uri, contact_hash, updated_at FROM reporters
-		WHERE active ORDER BY role, name`)
-		SELECT r.address, r.role, r.name, r.active, r.updated_at,
-		       r.reputation_score, r.expires_at,
+		SELECT r.address, r.role, r.name, COALESCE(r.display_name, r.name), r.website_uri, r.contact_hash,
+		       r.active, r.updated_at, r.deleted_at, r.reputation_score, r.expires_at,
+		       rs.suspended_until,
 		       COALESCE(agg.tier, 0), COALESCE(agg.asset_count, 0), COALESCE(agg.report_count, 0)
 		FROM reporters r
+		LEFT JOIN reporter_suspensions rs
+		  ON rs.address = r.address AND rs.suspended_until > now()
 		LEFT JOIN (
 		    SELECT reporter, MAX(tier) AS tier,
 		           COUNT(DISTINCT sac) AS asset_count,
@@ -1363,26 +1811,22 @@ func (s *Store) Reporters(ctx context.Context, includeDeleted bool) ([]coverage.
 		    FROM reserve_reports
 		    GROUP BY reporter
 		) agg ON agg.reporter = r.address
-		ORDER BY r.role, r.name, r.address`)
+		WHERE r.active OR ($1 AND r.deleted_at IS NOT NULL)
+		ORDER BY r.role, r.name, r.address`, includeDeleted)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("query reporters: %w", err)
 	}
 	defer rows.Close()
 	var out []coverage.Reporter
 	for rows.Next() {
 		var r coverage.Reporter
-		var role int16
-		var websiteURI, contactHash *string
-		if err := rows.Scan(&r.Address, &role, &r.Name, &r.DisplayName, &websiteURI, &contactHash, &r.UpdatedAt); err != nil {
-			return nil, err
-		}
-		r.Role = uint32(role)
-		r.WebsiteURI, r.ContactHash = websiteURI, contactHash
 		var role, tier int32
 		var assetCount, reportCount int64
-		if err := rows.Scan(&r.Address, &role, &r.Name, &r.Active, &r.UpdatedAt,
-			&r.ReputationScore, &r.ExpiresAt, &tier, &assetCount, &reportCount); err != nil {
-			return nil, err
+		if err := rows.Scan(&r.Address, &role, &r.Name, &r.DisplayName, &r.WebsiteURI, &r.ContactHash,
+			&r.Active, &r.UpdatedAt, &r.DeletedAt, &r.ReputationScore, &r.ExpiresAt,
+			&r.SuspendedUntil,
+			&tier, &assetCount, &reportCount); err != nil {
+			return nil, fmt.Errorf("scan reporter: %w", err)
 		}
 		r.Role = uint32(role)
 		r.Tier = uint32(tier)
@@ -1393,43 +1837,7 @@ func (s *Store) Reporters(ctx context.Context, includeDeleted bool) ([]coverage.
 	return out, rows.Err()
 }
 
-// Disputes returns one asset's disputes newest-opened first. An empty status
-// returns both open and resolved disputes. The caller asks for limit+1 rows to
-// learn whether another page exists.
-func (s *Store) Disputes(ctx context.Context, sac, status string, limit, offset int) ([]coverage.Dispute, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT sac, reporter, disputer, status, resolution, report_as_of,
-		       hold_until_ledger, opened_ledger, opened_at, resolved_ledger, resolved_at, tx_hash
-		FROM disputes
-		WHERE sac = $1 AND ($2 = '' OR status = $2)
-		ORDER BY opened_at DESC, id DESC
-		LIMIT $3 OFFSET $4`, sac, status, limit, offset)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []coverage.Dispute
-	for rows.Next() {
-		var d coverage.Dispute
-		var holdUntil, openedLedger int64
-		var resolvedLedger *int64
-		var resolvedAt *time.Time
-		if err := rows.Scan(&d.SAC, &d.Reporter, &d.Disputer, &d.Status, &d.Resolution,
-			&d.ReportAsOf, &holdUntil, &openedLedger, &d.OpenedAt,
-			&resolvedLedger, &resolvedAt, &d.TxHash); err != nil {
-			return nil, err
-		}
-		d.HoldUntilLedger = uint32(holdUntil)
-		d.OpenedLedger = uint32(openedLedger)
-		if resolvedLedger != nil {
-			ledger := uint32(*resolvedLedger)
-			d.ResolvedLedger = &ledger
-		}
-		d.ResolvedAt = resolvedAt
-		out = append(out, d)
-	}
-	return out, rows.Err()
-// ---- aggregate stats -------------------------------------------------------
+// ---- breakdowns and toml --------------------------------------------------
 
 // Stats is the summary served at /v1/stats.
 type Stats struct {
@@ -1616,6 +2024,12 @@ const webhookCols = `id, owner_key_hash, url, secret_hash, secret_ciphertext, cr
 	deliveries, failures`
 
 func scanWebhook(row pgx.Row) (Webhook, error) {
+	var w Webhook
+	err := row.Scan(&w.ID, &w.OwnerKeyHash, &w.URL, &w.SecretHash, &w.SecretCiphertext, &w.CreatedAt,
+		&w.LastDeliveryAt, &w.LastDeliveryStatus, &w.LastDeliveryError, &w.Deliveries, &w.Failures)
+	return w, err
+}
+
 // LatestIssuerToml returns the most recently fetched stellar.toml snapshot
 // with cached content for issuer, or ErrNotFound when the issuer has not been
 // synced yet.
@@ -1636,13 +2050,6 @@ func (s *Store) LatestIssuerToml(ctx context.Context, issuer string) (coverage.I
 	}
 	snap.FetchedAt = snap.FetchedAt.UTC()
 	return snap, nil
-}
-
-func (s *Store) CreateWebhook(ctx context.Context, url, secretHash string, ciphertext []byte) (Webhook, error) {
-	var w Webhook
-	err := row.Scan(&w.ID, &w.OwnerKeyHash, &w.URL, &w.SecretHash, &w.SecretCiphertext, &w.CreatedAt,
-		&w.LastDeliveryAt, &w.LastDeliveryStatus, &w.LastDeliveryError, &w.Deliveries, &w.Failures)
-	return w, err
 }
 
 // CreateWebhook registers one endpoint for the key with this fingerprint. It
@@ -1673,6 +2080,10 @@ func (s *Store) CreateWebhook(ctx context.Context, url, secretHash string, ciphe
 		ownerKeyHash, url, secretHash, ciphertext))
 	if err != nil {
 		return Webhook{}, fmt.Errorf("create webhook: %w", err)
+	}
+	if err := recordAudit(ctx, tx, "", "webhook.create", "webhook", strconv.FormatInt(w.ID, 10),
+		map[string]any{"url": url}); err != nil {
+		return Webhook{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Webhook{}, fmt.Errorf("commit webhook: %w", err)
@@ -1716,23 +2127,6 @@ func (s *Store) queryWebhooks(ctx context.Context, sql string, args ...any) ([]W
 // deletable by the admin token only.
 func (s *Store) DeleteWebhook(ctx context.Context, id int64, ownerKeyHash string, allowLegacyAdmin bool) error {
 	tx, err := s.pool.Begin(ctx)
-func (s *Store) GetWebhook(ctx context.Context, id int64) (Webhook, bool, error) {
-	var w Webhook
-	err := s.pool.QueryRow(ctx, `
-		SELECT id, url, secret_hash, secret_ciphertext, created_at
-		FROM webhooks WHERE id = $1`, id,
-	).Scan(&w.ID, &w.URL, &w.SecretHash, &w.SecretCiphertext, &w.CreatedAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Webhook{}, false, nil
-	}
-	if err != nil {
-		return Webhook{}, false, fmt.Errorf("get webhook: %w", err)
-	}
-	return w, true, nil
-}
-
-func (s *Store) DeleteWebhook(ctx context.Context, id int64) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM webhooks WHERE id = $1`, id)
 	if err != nil {
 		return fmt.Errorf("begin delete webhook: %w", err)
 	}
@@ -1753,10 +2147,25 @@ func (s *Store) DeleteWebhook(ctx context.Context, id int64) (bool, error) {
 	if _, err := tx.Exec(ctx, `DELETE FROM webhooks WHERE id = $1`, id); err != nil {
 		return fmt.Errorf("delete webhook: %w", err)
 	}
+	if err := recordAudit(ctx, tx, "", "webhook.delete", "webhook", strconv.FormatInt(id, 10), nil); err != nil {
+		return err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit delete webhook: %w", err)
 	}
 	return nil
+}
+
+// GetWebhook returns one endpoint by id, and false when there is none.
+func (s *Store) GetWebhook(ctx context.Context, id int64) (Webhook, bool, error) {
+	w, err := scanWebhook(s.pool.QueryRow(ctx, `SELECT `+webhookCols+` FROM webhooks WHERE id = $1`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Webhook{}, false, nil
+	}
+	if err != nil {
+		return Webhook{}, false, fmt.Errorf("get webhook: %w", err)
+	}
+	return w, true, nil
 }
 
 // RecordWebhookDelivery records one delivery attempt against its endpoint.
@@ -1789,11 +2198,12 @@ type ReplaySummary struct {
 	Reports   int
 	Reporters int
 	Revoked   int
+	Stakes    int
 }
 
 // Total is the number of events in the summary.
 func (s ReplaySummary) Total() int {
-	return s.Assets + s.Supplies + s.Reports + s.Reporters + s.Revoked
+	return s.Assets + s.Supplies + s.Reports + s.Reporters + s.Revoked + s.Stakes
 }
 
 // Add accumulates another summary.
@@ -1803,6 +2213,7 @@ func (s *ReplaySummary) Add(other ReplaySummary) {
 	s.Reports += other.Reports
 	s.Reporters += other.Reporters
 	s.Revoked += other.Revoked
+	s.Stakes += other.Stakes
 }
 
 // SummarizeReplay counts the events a replay would apply, without touching the
@@ -1821,6 +2232,8 @@ func SummarizeReplay(events []any) ReplaySummary {
 			summary.Reporters++
 		case soroban.ReporterRevoked:
 			summary.Revoked++
+		case soroban.StakeChanged:
+			summary.Stakes++
 		}
 	}
 	return summary
@@ -1842,9 +2255,12 @@ func (s *Store) ApplyReplayEvents(ctx context.Context, events []any) (ReplaySumm
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	for _, ev := range events {
-		if err := applyEvent(ctx, tx, ev); err != nil {
+		if _, err := applyEvent(ctx, tx, ev); err != nil {
 			return summary, err
 		}
+	}
+	if err := refreshLatestCoverage(ctx, tx); err != nil {
+		return summary, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return summary, fmt.Errorf("commit replay: %w", err)
@@ -1853,13 +2269,84 @@ func (s *Store) ApplyReplayEvents(ctx context.Context, events []any) (ReplaySumm
 }
 
 // CreateAPIKey stores a bcrypt hash and returns the selector used to locate it.
-func (s *Store) CreateAPIKey(ctx context.Context, keyHash string) (int64, error) {
-	var id int64
-	err := s.pool.QueryRow(ctx,
-		`INSERT INTO api_keys (key_hash) VALUES ($1) RETURNING id`, keyHash,
-	).Scan(&id)
+type WebhookDeliveryItem struct {
+	ID          int64
+	URL         string
+	Payload     string
+	Attempts    int
+	MaxAttempts int
+	NextRetryAt time.Time
+	LastError   *string
+	Dead        bool
+}
+
+func (s *Store) DequeueWebhookDelivery(ctx context.Context) (*WebhookDeliveryItem, error) {
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var item WebhookDeliveryItem
+	var lastErr pgtype.Text
+	err = tx.QueryRow(ctx, `
+		SELECT id, url, payload, attempts, max_attempts, next_retry_at, last_error, dead
+		FROM webhook_delivery_queue
+		WHERE NOT dead AND next_retry_at <= now()
+		ORDER BY next_retry_at
+		LIMIT 1
+		FOR UPDATE SKIP LOCKED`).Scan(
+		&item.ID, &item.URL, &item.Payload, &item.Attempts, &item.MaxAttempts, &item.NextRetryAt, &lastErr, &item.Dead,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if lastErr.Valid {
+		s := lastErr.String
+		item.LastError = &s
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+func (s *Store) CompleteWebhookDelivery(ctx context.Context, id int64) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM webhook_delivery_queue WHERE id = $1`, id)
+	return err
+}
+
+func (s *Store) DeadLetterWebhookDelivery(ctx context.Context, id int64, errMsg string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE webhook_delivery_queue SET dead = true, last_error = $2, updated_at = now() WHERE id = $1`, id, errMsg)
+	return err
+}
+
+func (s *Store) RetryWebhookDelivery(ctx context.Context, id int64, nextRetry time.Time, errMsg string) error {
+	_, err := s.pool.Exec(ctx, `UPDATE webhook_delivery_queue SET attempts = attempts + 1, next_retry_at = $2, last_error = $3, updated_at = now() WHERE id = $1`, id, nextRetry, errMsg)
+	return err
+}
+
+func (s *Store) CreateAPIKey(ctx context.Context, keyHash string) (int64, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("begin create API key: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var id int64
+	if err := tx.QueryRow(ctx,
+		`INSERT INTO api_keys (key_hash) VALUES ($1) RETURNING id`, keyHash,
+	).Scan(&id); err != nil {
 		return 0, fmt.Errorf("create API key: %w", err)
+	}
+	if err := recordAudit(ctx, tx, "", "api_key.create", "api_key", strconv.FormatInt(id, 10), nil); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, fmt.Errorf("commit API key: %w", err)
 	}
 	return id, nil
 }
@@ -1896,6 +2383,15 @@ func (s *Store) ValidateAPIKey(ctx context.Context, key string) (bool, error) {
 // 'Infinity') is an error, never zero: a zero would be served as zero supply
 // or zero reserves, which the API reports as a real reading.
 func parseAmount(s string) (*big.Int, error) {
+	n, ok := new(big.Int).SetString(s, 10)
+	if !ok {
+		return nil, fmt.Errorf("amount %q is not an integer", s)
+	}
+	return n, nil
+}
+
+// ParseAmount is the exported version of parseAmount, usable from the API package.
+func ParseAmount(s string) (*big.Int, error) {
 	n, ok := new(big.Int).SetString(s, 10)
 	if !ok {
 		return nil, fmt.Errorf("amount %q is not an integer", s)
@@ -1963,68 +2459,27 @@ func (s *Store) UpdateWebhookDLQFailure(ctx context.Context, webhookID, id int64
 }
 
 func (s *Store) DeleteWebhookDLQ(ctx context.Context, webhookID, id int64) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM webhook_dlq WHERE webhook_id = $1 AND id = $2`, webhookID, id)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("begin delete webhook DLQ entry: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	tag, err := tx.Exec(ctx, `DELETE FROM webhook_dlq WHERE webhook_id = $1 AND id = $2`, webhookID, id)
 	if err != nil {
 		return false, fmt.Errorf("delete webhook DLQ entry: %w", err)
 	}
-	return tag.RowsAffected() != 0, nil
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	if err := recordAudit(ctx, tx, "", "webhook_dlq.delete", "webhook_dlq", strconv.FormatInt(id, 10),
+		map[string]any{"webhook_id": webhookID}); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit delete webhook DLQ entry: %w", err)
+	}
+	return true, nil
 }
-
-// RecordWebhookDelivery keeps one delivery attempt, successful or failed, so
-// its latency can be compared with the endpoint's error.
-func (s *Store) RecordWebhookDelivery(ctx context.Context, d WebhookDelivery) error {
-	var errText any
-	if d.Error != "" {
-		errText = d.Error
-	}
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO webhook_deliveries
-		  (webhook_id, event, status_code, error, delivery_latency_ms, attempted_at)
-		VALUES ($1, $2, $3, $4, $5, $6)`,
-		d.WebhookID, d.Event, d.StatusCode, errText, d.DeliveryLatencyMS, d.AttemptedAt)
-	if err != nil {
-		return fmt.Errorf("record webhook delivery: %w", err)
-	}
-	return nil
-}
-
-// ListWebhookDLQ returns failed delivery attempts for one webhook, newest
-// first. They are the dead letters an operator can inspect and retry.
-func (s *Store) ListWebhookDLQ(ctx context.Context, webhookID int64, limit int) ([]WebhookDelivery, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, webhook_id, event, status_code, COALESCE(error, ''),
-		       delivery_latency_ms, attempted_at
-		FROM webhook_deliveries
-		WHERE webhook_id = $1 AND error IS NOT NULL
-		ORDER BY id DESC LIMIT $2`, webhookID, limit)
-	if err != nil {
-		return nil, fmt.Errorf("list webhook DLQ: %w", err)
-	}
-	defer rows.Close()
-	var out []WebhookDelivery
-	for rows.Next() {
-		var d WebhookDelivery
-		if err := rows.Scan(&d.ID, &d.WebhookID, &d.Event, &d.StatusCode, &d.Error,
-			&d.DeliveryLatencyMS, &d.AttemptedAt); err != nil {
-			return nil, fmt.Errorf("scan webhook DLQ entry: %w", err)
-		}
-		out = append(out, d)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list webhook DLQ rows: %w", err)
-	}
-	return out, nil
-}
-
-func mustBig(s string) *big.Int {
-	n, ok := new(big.Int).SetString(s, 10)
-	if !ok {
-		return new(big.Int)
-	}
-	return n
-}
-
-// ---- advisory lock --------------------------------------------------------
 
 // posterLockKey is the Postgres advisory lock key for the supply poster.
 // Fixed value; must not collide with any other advisory lock in the database.
@@ -2057,6 +2512,33 @@ func (s *Store) TryPostLock(ctx context.Context) (func(), error) {
 	return unlock, nil
 }
 
+// TryIngestStreamLock acquires a Postgres session-level advisory lock keyed by
+// name, so that only one ingest worker runs a given cursor stream at a time.
+// It returns an unlock function, whether the lock was acquired, and any error.
+// When acquired is false the caller already holds no lock and should skip this
+// tick for that stream.
+func (s *Store) TryIngestStreamLock(ctx context.Context, name string) (func(), bool, error) {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("acquire connection for ingest stream lock: %w", err)
+	}
+	var acquired bool
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, name).Scan(&acquired); err != nil {
+		conn.Release()
+		return nil, false, fmt.Errorf("pg_try_advisory_lock: %w", err)
+	}
+	if !acquired {
+		conn.Release()
+		return nil, false, nil
+	}
+	unlock := func() {
+		unlockCtx := context.Background()
+		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, name)
+		conn.Release()
+	}
+	return unlock, true, nil
+}
+
 // ---- reconciliation -------------------------------------------------------
 
 // SaveChainSupply records a snapshot read back from contract state, and reports
@@ -2065,25 +2547,44 @@ func (s *Store) TryPostLock(ctx context.Context) (func(), error) {
 // row is marked 'chain' with an empty tx_hash and is only written when it is
 // ahead of everything stored for the asset.
 func (s *Store) SaveChainSupply(ctx context.Context, sac string, sp coverage.Supply) (bool, error) {
-	tag, err := s.pool.Exec(ctx, `
-		INSERT INTO supply_snapshots
-		  (event_id, sac, amount, at_ledger, breakdown_hash, poster, posted_ledger, posted_at, tx_hash, source)
-		SELECT $1, $2, $3::numeric, $4, $5, $6, $4, $7, '', 'chain'
-		WHERE NOT EXISTS (
-		    SELECT 1 FROM supply_snapshots WHERE sac = $2 AND at_ledger >= $4
-		)
-		ON CONFLICT (event_id) DO NOTHING`,
-		chainSupplyID(sac, sp.Ledger), sac, sp.Amount.String(), int64(sp.Ledger),
-		sp.BreakdownHash, sp.Poster, sp.PostedAt)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("begin chain supply save: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, sac); err != nil {
+		return false, fmt.Errorf("lock supply snapshots for %s: %w", sac, err)
+	}
+	var latestLedger int64
+	err = tx.QueryRow(ctx, `
+		SELECT at_ledger FROM supply_snapshot_values
+		WHERE sac = $1 ORDER BY at_ledger DESC, event_id DESC LIMIT 1`, sac).Scan(&latestLedger)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return false, fmt.Errorf("read latest supply snapshot for %s: %w", sac, err)
+	}
+	if err == nil && latestLedger >= int64(sp.Ledger) {
+		return false, nil
+	}
+	event := soroban.SupplyPosted{
+		Meta:          soroban.Meta{ID: chainSupplyID(sac, sp.Ledger), Ledger: sp.Ledger, ClosedAt: sp.PostedAt},
+		SAC:           sac,
+		Amount:        sp.Amount,
+		AtLedger:      sp.Ledger,
+		BreakdownHash: sp.BreakdownHash,
+		Poster:        sp.Poster,
+	}
+	tag, err := insertSupplySnapshot(ctx, tx, event, "chain")
 	if err != nil {
 		return false, fmt.Errorf("save chain supply: %w", err)
 	}
 	// The ledger holds this hash, so its breakdown backs a real snapshot.
-	if err := confirmBreakdown(ctx, s.pool, sac, sp.BreakdownHash); err != nil {
+	if err := confirmBreakdown(ctx, tx, sac, sp.BreakdownHash); err != nil {
 		return false, err
 	}
-	return tag.RowsAffected() > 0, nil
 	added := tag.RowsAffected() > 0
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit chain supply: %w", err)
+	}
 	if added {
 		if err := s.RefreshLatestCoverage(ctx); err != nil {
 			return false, err
@@ -2102,7 +2603,7 @@ func (s *Store) SaveChainReport(ctx context.Context, sac string, r coverage.Repo
 		WHERE NOT EXISTS (
 		    SELECT 1 FROM reserve_reports WHERE sac = $2 AND tier = $3 AND as_of >= $5
 		)
-		ON CONFLICT (event_id) DO NOTHING`,
+		ON CONFLICT (event_id, posted_at) DO NOTHING`,
 		chainReportID(sac, r.Tier, r.AsOf), sac, int16(r.Tier), r.Amount.String(), r.AsOf,
 		r.Reporter, r.DocHash, r.DocURI, r.PostedAt)
 	if err != nil {
@@ -2110,6 +2611,9 @@ func (s *Store) SaveChainReport(ctx context.Context, sac string, r coverage.Repo
 	}
 	added := tag.RowsAffected() > 0
 	if added {
+		if err := refreshDiversity(ctx, s.pool, sac); err != nil {
+			return false, err
+		}
 		if err := s.RefreshLatestCoverage(ctx); err != nil {
 			return false, err
 		}
@@ -2142,14 +2646,26 @@ func (r PruneResult) Total() int64 {
 // Prune deletes snapshots, reports and breakdowns posted before cutoff. A
 // breakdown is kept while any surviving snapshot still refers to it, because
 // /v1/breakdowns/{hash} must keep serving the bytes behind a live hash.
+//
+// Months of reports that expired as a whole are dropped first, so only the
+// month the cutoff falls in is deleted row by row.
 func (s *Store) Prune(ctx context.Context, cutoff time.Time) (PruneResult, error) {
+	var out PruneResult
+	dropped, err := s.dropReportPartitions(ctx, cutoff)
+	out.ReserveReports = dropped
+	if err != nil {
+		return out, fmt.Errorf("prune reserve reports: %w", err)
+	}
+
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return PruneResult{}, err
+		return out, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var out PruneResult
+	if err := checkpointFirstRetainedSupply(ctx, tx, cutoff, nil); err != nil {
+		return out, err
+	}
 	tag, err := tx.Exec(ctx, `DELETE FROM supply_snapshots WHERE posted_at < $1`, cutoff)
 	if err != nil {
 		return out, fmt.Errorf("prune supply snapshots: %w", err)
@@ -2160,7 +2676,7 @@ func (s *Store) Prune(ctx context.Context, cutoff time.Time) (PruneResult, error
 	if err != nil {
 		return out, fmt.Errorf("prune reserve reports: %w", err)
 	}
-	out.ReserveReports = tag.RowsAffected()
+	out.ReserveReports += tag.RowsAffected()
 
 	tag, err = tx.Exec(ctx, `
 		DELETE FROM breakdowns b
@@ -2173,6 +2689,14 @@ func (s *Store) Prune(ctx context.Context, cutoff time.Time) (PruneResult, error
 
 	if _, err := tx.Exec(ctx, `REFRESH MATERIALIZED VIEW latest_coverage`); err != nil {
 		return out, fmt.Errorf("refresh latest_coverage after prune: %w", err)
+	}
+	if err := recordAudit(ctx, tx, "", "retention.prune", "retention", cutoff.UTC().Format(time.RFC3339),
+		map[string]any{
+			"supply_snapshots": out.SupplySnapshots,
+			"reserve_reports":  out.ReserveReports,
+			"breakdowns":       out.Breakdowns,
+		}); err != nil {
+		return out, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return out, fmt.Errorf("commit prune: %w", err)
@@ -2254,6 +2778,9 @@ func (s *Store) DeleteEventsFromLedger(ctx context.Context, from uint32) (Reinde
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var out ReindexCounts
+	if err := checkpointFirstRetainedSupply(ctx, tx, nil, &from); err != nil {
+		return out, err
+	}
 	tag, err := tx.Exec(ctx, `
 		DELETE FROM supply_snapshots
 		WHERE at_ledger >= $1 OR posted_ledger >= $1`, int64(from))
@@ -2274,6 +2801,12 @@ func (s *Store) DeleteEventsFromLedger(ctx context.Context, from uint32) (Reinde
 	}
 	out.Assets = tag.RowsAffected()
 
+	// The operator asked for these ledgers to be read again, whatever chain
+	// they are on now, so their old hashes must not stop ingestion.
+	if _, err := tx.Exec(ctx, `DELETE FROM ledger_checkpoints WHERE ledger >= $1`, int64(from)); err != nil {
+		return out, fmt.Errorf("delete ledger checkpoints: %w", err)
+	}
+
 	if _, err := tx.Exec(ctx, `REFRESH MATERIALIZED VIEW latest_coverage`); err != nil {
 		return out, fmt.Errorf("refresh latest_coverage after reindex delete: %w", err)
 	}
@@ -2286,8 +2819,19 @@ func (s *Store) DeleteEventsFromLedger(ctx context.Context, from uint32) (Reinde
 // ResetIngestCursor removes the saved cursor so the next ingest starts from
 // the configured StartLedger instead of resuming after the discarded range.
 func (s *Store) ResetIngestCursor(ctx context.Context, name string) error {
-	if _, err := s.pool.Exec(ctx, `DELETE FROM ingest_cursor WHERE name = $1`, name); err != nil {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin reset ingest cursor: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `DELETE FROM ingest_cursor WHERE name = $1`, name); err != nil {
 		return fmt.Errorf("reset ingest cursor: %w", err)
+	}
+	if err := recordAudit(ctx, tx, "", "ingest_cursor.reset", "ingest_cursor", name, nil); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit reset ingest cursor: %w", err)
 	}
 	return nil
 }
@@ -2353,7 +2897,7 @@ func (s *Store) SaveChainReporter(ctx context.Context, r coverage.Reporter) (boo
 		SET role = EXCLUDED.role, name = EXCLUDED.name,
 		    display_name = EXCLUDED.display_name, website_uri = EXCLUDED.website_uri,
 		    contact_hash = EXCLUDED.contact_hash, active = true,
-		    updated_at = now()
+		    deleted_at = NULL, updated_at = now()
 		WHERE reporters.active = false
 		   OR reporters.role <> EXCLUDED.role
 		   OR reporters.name <> EXCLUDED.name
@@ -2432,7 +2976,9 @@ func (s *Store) GetVault(ctx context.Context, sac string) (coverage.Vault, error
 	if err != nil {
 		return v, fmt.Errorf("get vault: %w", err)
 	}
-	v.ReserveBalance = mustBig(balance)
+	if v.ReserveBalance, err = parseAmount(balance); err != nil {
+		return v, fmt.Errorf("vault reserve balance for %s: %w", sac, err)
+	}
 	v.ThresholdBps = uint32(threshold)
 	v.UpdatedAt = v.UpdatedAt.UTC()
 	return v, nil
@@ -2461,4 +3007,73 @@ func (s *Store) SaveVault(ctx context.Context, v coverage.Vault) error {
 		return fmt.Errorf("save vault: %w", err)
 	}
 	return nil
+}
+
+// RecordWebhookAttempt keeps one delivery attempt, successful or failed, so
+// its latency can be compared with the endpoint's error.
+func (s *Store) RecordWebhookAttempt(ctx context.Context, d WebhookDelivery) error {
+	var errText any
+	if d.Error != "" {
+		errText = d.Error
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO webhook_deliveries
+		  (webhook_id, event, status_code, error, delivery_latency_ms, attempted_at)
+		VALUES ($1, $2, $3, $4, $5, $6)`,
+		d.WebhookID, d.Event, d.StatusCode, errText, d.DeliveryLatencyMS, d.AttemptedAt)
+	if err != nil {
+		return fmt.Errorf("record webhook attempt: %w", err)
+	}
+	return nil
+}
+
+// ListFailedWebhookAttempts returns failed delivery attempts for one webhook, newest
+// first. Payloads that exhausted their retries are in ListWebhookDLQ.
+func (s *Store) ListFailedWebhookAttempts(ctx context.Context, webhookID int64, limit int) ([]WebhookDelivery, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, webhook_id, event, status_code, COALESCE(error, ''),
+		       delivery_latency_ms, attempted_at
+		FROM webhook_deliveries
+		WHERE webhook_id = $1 AND error IS NOT NULL
+		ORDER BY id DESC LIMIT $2`, webhookID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list failed webhook attempts: %w", err)
+	}
+	defer rows.Close()
+	var out []WebhookDelivery
+	for rows.Next() {
+		var d WebhookDelivery
+		if err := rows.Scan(&d.ID, &d.WebhookID, &d.Event, &d.StatusCode, &d.Error,
+			&d.DeliveryLatencyMS, &d.AttemptedAt); err != nil {
+			return nil, fmt.Errorf("scan webhook attempt: %w", err)
+		}
+		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list failed webhook attempts rows: %w", err)
+	}
+	return out, nil
+}
+
+type ProtocolStats struct {
+	TotalAssets    int64 `json:"total_assets"`
+	TotalReporters int64 `json:"total_reporters"`
+	TotalReports   int64 `json:"total_reports"`
+}
+
+func (s *Store) GetStats(ctx context.Context) (ProtocolStats, error) {
+	var stats ProtocolStats
+	err := s.pool.QueryRow(ctx, `
+		SELECT 
+		  (SELECT COUNT(*) FROM assets),
+		  (SELECT COUNT(*) FROM reporters WHERE deleted_at IS NULL),
+		  (SELECT COUNT(*) FROM reserve_reports)
+	`).Scan(&stats.TotalAssets, &stats.TotalReporters, &stats.TotalReports)
+	return stats, err
+}
+
+// GetAssetWatchers lists the addresses watching sac. The watcher table is not
+// populated yet, so it reports none.
+func (s *Store) GetAssetWatchers(ctx context.Context, sac string, limit, offset int) ([]any, error) {
+	return []any{}, nil
 }

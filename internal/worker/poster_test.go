@@ -97,7 +97,6 @@ func (f *fakeBreakdowns) DeleteUnconfirmedBreakdowns(_ context.Context, olderTha
 	return 0, f.pruneErr
 }
 
-type fakeLedger struct{ seq uint32 }
 // fakeLedger reports seq, advancing by step on each call so a test can model
 // an RPC catching up to Horizon.
 type fakeLedger struct {
@@ -435,6 +434,19 @@ func TestPosterPostsZeroSnapshotForAssetWithNoHolders(t *testing.T) {
 	}
 	if amount.Sign() != 0 {
 		t.Errorf("posted amount = %s, want 0", amount)
+	}
+}
+
+func TestPosterSkipsAssetWithUnauthorizedBalances(t *testing.T) {
+	b := testBreakdown("10000000", 5_469_000)
+	b.Unauthorized = "1"
+	c := &fakeContracts{supply: xdr.ScVal{Type: xdr.ScValTypeScvVoid}}
+	db := &fakeBreakdowns{}
+	if err := newPoster(&fakeHorizon{breakdown: b}, c, db).Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.invoked) != 0 || len(db.saved) != 0 {
+		t.Fatalf("frozen asset side effects: invoked=%v saved=%v; want no post or breakdown", c.invoked, db.saved)
 	}
 }
 

@@ -20,18 +20,21 @@ deployments do).
 
 ## End-to-end test
 
-`internal/e2e` runs the standalone network preset and the event ingester
-against a local Stellar network (`stellar/quickstart --local` in Docker). It is
-skipped unless `PLIMSOLL_E2E=1`, so `go test ./...` and CI never need Docker:
+`internal/e2e` runs against a local Stellar network (`stellar/quickstart --local`
+in Docker). `TestSmoke` builds the indexer, starts it on an empty Postgres,
+submits a transaction, checks that its event is ingested and stored, and stops
+the process with `SIGTERM`. CI runs it on every pull request as the `smoke` job.
+It is skipped unless `PLIMSOLL_E2E=1`, so `go test ./...` never needs Docker:
 
 ```bash
 PLIMSOLL_E2E=1 go test ./internal/e2e/ -v -timeout 10m
 ```
 
 It needs Docker and port 8000 free, and removes its container afterwards.
-`PLIMSOLL_E2E_IMAGE` overrides the image. The Plimsoll contracts are not
-deployed to that network, so it covers connectivity, the preset defaults and
-the ingest loop, not decoding of contract events.
+`PLIMSOLL_E2E_IMAGE` overrides the image; CI pins one by digest in
+`.github/workflows/ci.yml`. The Plimsoll contracts are not deployed to that
+network, so a Stellar Asset Contract supplies the events. That covers the path
+from a signed transaction to `raw_events`, not decoding of Plimsoll events.
 
 ## Weekly testnet integration
 
@@ -86,6 +89,27 @@ To change the schema:
    server for the package (the binaries download once, to
    `~/.embedded-postgres-go`) and give each test its own database through
    `newDatabase(t)` or `openStore(t)`. `go test -short ./...` skips them.
+   `TestEveryMigrationRollsBack` picks a new file up by itself: it makes the
+   migration fail after its last statement and checks that nothing is left.
+5. Keep it compatible with the release that is running. CI's `migrations` job
+   builds the schema of the base branch, fills every table from
+   `internal/store/testdata/production_seed.sql`, applies your migration and
+   fails if a merged migration changed, the upgrade fails on existing rows, rows
+   disappear, or the running release would break: a column it uses is removed,
+   retyped or newly required. Run it with `scripts/ci-migration-compat.sh`
+   (after `git fetch origin main`; pass another ref to upgrade from that). Add a
+   row to the seed for every new table.
+
+   To remove a column, stop using it in one release and drop it in a later one.
+   The migration that drops it says why on a line of its own, which turns off
+   the checks on columns and row counts:
+   `-- compat: breaking <reason>`.
+
+There are no down migrations. A migration that fails rolls back the whole
+upgrade, and one that was applied is undone by a new migration.
+
+`plimsoll-indexer migrate -dry-run` prints the migrations a database has not
+applied yet, without applying them.
 
 `0001_initial.sql` is the schema from before migrations. Its statements are
 `IF NOT EXISTS`, so a database created by an older indexer adopts it without

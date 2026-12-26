@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 
 	"github.com/stellar/go-stellar-sdk/xdr"
 
@@ -27,6 +28,7 @@ type reconcileStore interface {
 	ReportReporterAddresses(ctx context.Context) ([]string, error)
 	SaveChainReporter(ctx context.Context, r coverage.Reporter) (bool, error)
 	MarkReporterInactive(ctx context.Context, address string) (bool, error)
+	SaveChainStake(ctx context.Context, address string, stake *big.Int) (bool, error)
 }
 
 // Reconciler reads each listed asset's current supply snapshot and reserve
@@ -49,7 +51,10 @@ type Reconciler struct {
 	Store              reconcileStore
 	LedgerID           string
 	ReporterRegistryID string
-	Log                *slog.Logger
+	// Events is the ingest filter. State whose events are filtered out is not
+	// recovered: those rows are missing on purpose.
+	Events soroban.EventFilter
+	Log    *slog.Logger
 }
 
 // Tiers are checked in full because a report can be posted at any of them.
@@ -71,8 +76,10 @@ func (rc *Reconciler) Run(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("%s: %w", a.Code, err))
 		}
 	}
-	if err := rc.reconcileReporters(ctx); err != nil {
-		errs = append(errs, err)
+	if rc.Events.Allows(soroban.EventReporterSet) || rc.Events.Allows(soroban.EventStakeChanged) {
+		if err := rc.reconcileReporters(ctx); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -83,6 +90,18 @@ func (rc *Reconciler) reconcileOne(ctx context.Context, sac, code string) error 
 		return err
 	}
 
+	if rc.Events.Allows(soroban.EventSupplyPosted) {
+		if err := rc.reconcileSupply(ctx, sac, code, sacVal); err != nil {
+			return err
+		}
+	}
+	if rc.Events.Allows(soroban.EventReservePosted) {
+		return rc.reconcileReports(ctx, sac, code, sacVal)
+	}
+	return nil
+}
+
+func (rc *Reconciler) reconcileSupply(ctx context.Context, sac, code string, sacVal xdr.ScVal) error {
 	res, err := rc.Invoker.Read(ctx, rc.LedgerID, "get_supply", []xdr.ScVal{sacVal})
 	if err != nil {
 		return fmt.Errorf("get_supply: %w", err)
@@ -107,7 +126,10 @@ func (rc *Reconciler) reconcileOne(ctx context.Context, sac, code string) error 
 				"code", code, "at_ledger", state.Ledger, "posted_at", state.Timestamp)
 		}
 	}
+	return nil
+}
 
+func (rc *Reconciler) reconcileReports(ctx context.Context, sac, code string, sacVal xdr.ScVal) error {
 	var errs []error
 	for _, tier := range reconciledTiers {
 		res, err := rc.Invoker.Read(ctx, rc.LedgerID, "get_report", []xdr.ScVal{sacVal, soroban.U32Val(tier)})
@@ -168,6 +190,8 @@ func (rc *Reconciler) reconcileReporters(ctx context.Context) error {
 	}
 
 	var errs []error
+	stakes := rc.Events.Allows(soroban.EventStakeChanged)
+	reporters := rc.Events.Allows(soroban.EventReporterSet)
 	for addr := range seen {
 		addrVal, err := soroban.AddressVal(addr)
 		if err != nil {
@@ -182,6 +206,20 @@ func (rc *Reconciler) reconcileReporters(ctx context.Context) error {
 		state, err := soroban.DecodeReporterState(res)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("decode get_reporter %s: %w", addr, err))
+			continue
+		}
+		if stakes {
+			err := rc.reconcileStake(ctx, addr, addrVal)
+			if soroban.IsMissingFunction(err) {
+				// A registry from before stakes existed. Its reporters' stakes
+				// stay unknown, and there is no point asking for the others.
+				rc.Log.Debug("registry does not track stakes; skipping them")
+				stakes = false
+			} else if err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if !reporters {
 			continue
 		}
 		if state != nil {
@@ -229,4 +267,26 @@ func (rc *Reconciler) reconcileReporters(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// reconcileStake reads the stake the registry tracks for one reporter. Stakes
+// change rarely, so after an ingestion gap the next stake_changed event could
+// be months away.
+func (rc *Reconciler) reconcileStake(ctx context.Context, addr string, addrVal xdr.ScVal) error {
+	res, err := rc.Invoker.Read(ctx, rc.ReporterRegistryID, "stake_of", []xdr.ScVal{addrVal})
+	if err != nil {
+		return fmt.Errorf("stake_of %s: %w", addr, err)
+	}
+	stake, err := soroban.AsI128(res)
+	if err != nil {
+		return fmt.Errorf("decode stake_of %s: %w", addr, err)
+	}
+	changed, err := rc.Store.SaveChainStake(ctx, addr, stake)
+	if err != nil {
+		return err
+	}
+	if changed {
+		rc.Log.Info("updated a reporter's stake from registry contract state", "address", addr, "stake", stake.String())
+	}
+	return nil
 }

@@ -7,17 +7,15 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
-	"fmt"
-	"os"
-	"path/filepath"
-	"log/slog"
-	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stellar/go-stellar-sdk/keypair"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/secrets"
 )
@@ -25,14 +23,16 @@ import (
 func TestEnvExampleDocumentsLoadVariables(t *testing.T) {
 	configSource, err := os.ReadFile("config.go")
 	if err != nil {
-		t.Fatalf("read config.go: %v", err)
+		t.Fatalf("read go: %v", err)
 	}
 	envExample, err := os.ReadFile("../../.env.example")
 	if err != nil {
 		t.Fatalf("read .env.example: %v", err)
 	}
 
-	codeNames := regexp.MustCompile(`"([A-Z][A-Z0-9_]*)"`)
+	// Every variable the indexer reads has an underscore except PORT and
+	// NETWORK; requiring one keeps the report's column headings out.
+	codeNames := regexp.MustCompile(`"([A-Z][A-Z0-9]*_[A-Z0-9_]*|PORT|NETWORK|ENVIRONMENT)"`)
 	documentedNames := regexp.MustCompile(`(?m)^([A-Z][A-Z0-9_]*)=`)
 
 	documented := make(map[string]bool)
@@ -52,7 +52,7 @@ func TestEnvExampleDocumentsLoadVariables(t *testing.T) {
 	sort.Strings(missing)
 
 	if len(missing) > 0 {
-		t.Errorf("variables read by config.Load are missing from .env.example: %s", strings.Join(missing, ", "))
+		t.Errorf("variables read by Load are missing from .env.example: %s", strings.Join(missing, ", "))
 	}
 }
 
@@ -77,20 +77,115 @@ const testContract = "CCHPT4TEJDPZQDSUVW3NP6A35ROGV4WEFZKT45SKWYCFZSUB7R5HIM7S"
 
 func setBase(t *testing.T) {
 	t.Helper()
-	for _, k := range []string{"NETWORK", "STELLAR_RPC_URL", "HORIZON_URL", "STELLAR_NETWORK_PASSPHRASE", "WEBHOOK_ADMIN_TOKEN", "WEBHOOK_API_KEYS", "WEBHOOK_ENCRYPTION_KEY", "WEBHOOK_SIGNING_SECRET", "SECRETS_PROVIDER", "SUPPLY_POSTER_SECRET", "SUPPLY_POSTER_SECRET_NAME", "DATABASE_PASSWORD_SECRET_NAME"} {
-	for _, k := range []string{"NETWORK", "STELLAR_RPC_URL", "HORIZON_URL", "STELLAR_NETWORK_PASSPHRASE", "SUPPLY_POSTER_SECRET", "SUPPLY_POSTER_SECRET_FILE"} {
-	for _, k := range []string{"NETWORK", "STELLAR_RPC_URL", "RPC_URL", "RPC_URLS", "STELLAR_RPC_URLS", "HORIZON_URL", "STELLAR_NETWORK_PASSPHRASE", "WEBHOOK_ADMIN_TOKEN", "WEBHOOK_ENCRYPTION_KEY"} {
-	for _, k := range []string{"NETWORK", "STELLAR_RPC_URL", "HORIZON_URL", "STELLAR_NETWORK_PASSPHRASE", "WEBHOOK_ADMIN_TOKEN", "WEBHOOK_ENCRYPTION_KEY", "METRICS_ENABLED"} {
 	for _, k := range []string{
-		"NETWORK", "STELLAR_RPC_URL", "HORIZON_URL", "STELLAR_NETWORK_PASSPHRASE",
-		"WEBHOOK_ADMIN_TOKEN", "WEBHOOK_ENCRYPTION_KEY",
-		"LOG_LEVEL", "LOG_LEVEL_API", "LOG_LEVEL_WORKER", "LOG_LEVEL_INGEST",
+		"CONFIG_PROFILE", "ENVIRONMENT", "APP_ENV", "GO_ENV", "RETENTION_DAYS", "ENABLE_GRAPHQL",
+		"NETWORK", "STELLAR_RPC_URL", "RPC_URL", "RPC_URLS", "STELLAR_RPC_URLS",
+		"HORIZON_URL", "STELLAR_NETWORK_PASSPHRASE",
+		"WEBHOOK_ADMIN_TOKEN", "WEBHOOK_API_KEYS", "WEBHOOK_ENCRYPTION_KEY", "WEBHOOK_SIGNING_SECRET",
+		"SECRETS_PROVIDER", "SUPPLY_POSTER_SECRET", "SUPPLY_POSTER_SECRET_FILE",
+		"SUPPLY_POSTER_SECRET_NAME", "DATABASE_PASSWORD_SECRET_NAME",
+		"DATABASE_READ_REPLICA_URL", "DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME",
+		"METRICS_ENABLED", "LOG_LEVEL", "LOG_LEVEL_API", "LOG_LEVEL_WORKER", "LOG_LEVEL_INGEST",
+		"INGEST_BATCH_SIZE", "CORS_ORIGINS", "DB_QUERY_TIMEOUT", "DB_READ_TIMEOUT", "DB_WRITE_TIMEOUT",
+		"DB_MIGRATION_TIMEOUT", "DB_PING_TIMEOUT", "DB_QUERY_TIMEOUT_READ", "DB_QUERY_TIMEOUT_WRITE",
+		"DB_QUERY_TIMEOUT_MIGRATION",
+		"COVERAGE_GAP_LEDGERS",
+		"RATE_LIMIT_ENABLED", "RATE_LIMITING_ENABLED",
+		"RATE_LIMIT_PER_IP", "RATE_LIMIT_IP", "RATE_LIMIT_REQUESTS_PER_IP",
+		"RATE_LIMIT_IP_RPM", "RATE_LIMIT_PER_IP_RPM", "RATE_LIMIT_IP_PER_MINUTE",
+		"RATE_LIMIT_PER_IP_PER_MINUTE", "RATE_LIMIT_MAX_PER_IP",
+		"RATE_LIMIT_PER_KEY", "RATE_LIMIT_KEY", "RATE_LIMIT_REQUESTS_PER_KEY",
+		"RATE_LIMIT_KEY_RPM", "RATE_LIMIT_PER_KEY_RPM", "RATE_LIMIT_KEY_PER_MINUTE",
+		"RATE_LIMIT_PER_KEY_PER_MINUTE", "RATE_LIMIT_MAX_PER_KEY",
+		"RATE_LIMIT_WINDOW", "RATE_LIMIT_PERIOD",
+		"RPC_FAILOVER_COOLDOWN", "MAX_REQUEST_BODY_BYTES", "QUERY_CACHE_TTL", "QUERY_CACHE_TTLS",
 	} {
 		t.Setenv(k, "")
 	}
 	t.Setenv("DATABASE_URL", "postgres://x")
 	t.Setenv("COVERAGE_LEDGER_ID", testContract)
 	t.Setenv("REPORTER_REGISTRY_ID", testContract)
+}
+
+func TestRateLimitConfiguration(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.RateLimitEnabled || got.RateLimitPerIP != 120 || got.RateLimitPerKey != 600 ||
+		got.RateLimitWindow != time.Minute {
+		t.Fatalf("rate limit defaults = enabled:%v perIP:%d perKey:%d window:%s",
+			got.RateLimitEnabled, got.RateLimitPerIP, got.RateLimitPerKey, got.RateLimitWindow)
+	}
+
+	setBase(t)
+	t.Setenv("RATE_LIMIT_ENABLED", "false")
+	t.Setenv("RATE_LIMIT_PER_IP", "5")
+	t.Setenv("RATE_LIMIT_PER_KEY", "0")
+	t.Setenv("RATE_LIMIT_WINDOW", "30s")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RateLimitEnabled || got.RateLimitPerIP != 5 || got.RateLimitPerKey != 0 ||
+		got.RateLimitWindow != 30*time.Second {
+		t.Fatalf("custom rate limits = %+v", got)
+	}
+
+	setBase(t)
+	t.Setenv("RATE_LIMIT_IP", "7")
+	t.Setenv("RATE_LIMIT_KEY_RPM", "70")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RateLimitPerIP != 7 || got.RateLimitPerKey != 70 {
+		t.Fatalf("alias rate limits = perIP:%d perKey:%d, want 7/70", got.RateLimitPerIP, got.RateLimitPerKey)
+	}
+
+	for _, tc := range []struct{ name, value string }{
+		{"RATE_LIMIT_ENABLED", "maybe"},
+		{"RATE_LIMIT_PER_IP", "-1"},
+		{"RATE_LIMIT_PER_KEY", "nope"},
+		{"RATE_LIMIT_WINDOW", "0s"},
+		{"RATE_LIMIT_WINDOW", "soon"},
+	} {
+		t.Run(tc.name+"="+tc.value, func(t *testing.T) {
+			setBase(t)
+			t.Setenv(tc.name, tc.value)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), tc.name) {
+				t.Fatalf("Load() error = %v, want error naming %s", err, tc.name)
+			}
+		})
+	}
+}
+
+func TestCoverageGapLedgerThreshold(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.CoverageGapLedgers != 100 {
+		t.Fatalf("default coverage gap threshold = %d, want 100", got.CoverageGapLedgers)
+	}
+
+	t.Setenv("COVERAGE_GAP_LEDGERS", "250")
+	got, err = Load()
+	if err != nil || got.CoverageGapLedgers != 250 {
+		t.Fatalf("custom coverage gap threshold = %d, err = %v", got.CoverageGapLedgers, err)
+	}
+
+	for _, invalid := range []string{"0", "-1", "4294967296", "nope"} {
+		t.Run(invalid, func(t *testing.T) {
+			setBase(t)
+			t.Setenv("COVERAGE_GAP_LEDGERS", invalid)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "COVERAGE_GAP_LEDGERS") {
+				t.Fatalf("Load() error = %v, want invalid threshold error", err)
+			}
+		})
+	}
 }
 
 func TestWebhookConfigurationMustBeComplete(t *testing.T) {
@@ -165,6 +260,23 @@ func TestNetworkPresets(t *testing.T) {
 		if got.RPCURL != c.rpc || got.HorizonURL != c.horizon || got.NetworkPassphrase != c.pass {
 			t.Errorf("NETWORK=%q: got %q %q %q", c.network, got.RPCURL, got.HorizonURL, got.NetworkPassphrase)
 		}
+	}
+}
+
+func TestMultiNetwork(t *testing.T) {
+	setBase(t)
+	// Provide RPC for mainnet since it has no default RPCURL in presets
+	t.Setenv("STELLAR_RPC_URL", "https://rpc.mainnet.example.org")
+	t.Setenv("NETWORK", "testnet,mainnet")
+	got, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(got.Networks) != 2 || got.Networks[0] != "testnet" || got.Networks[1] != "mainnet" {
+		t.Errorf("Networks = %v, want [testnet, mainnet]", got.Networks)
+	}
+	if got.Network != "testnet" {
+		t.Errorf("Network = %q, want testnet", got.Network)
 	}
 }
 
@@ -269,6 +381,9 @@ func TestLoadDefaults(t *testing.T) {
 	if got.Port != "8080" {
 		t.Errorf("Port = %q, want 8080", got.Port)
 	}
+	if got.GRPCPort != "50051" {
+		t.Errorf("GRPCPort = %q, want 50051", got.GRPCPort)
+	}
 	if got.LogLevel != "info" {
 		t.Errorf("LogLevel = %q, want info", got.LogLevel)
 	}
@@ -305,6 +420,27 @@ func TestLoadDefaults(t *testing.T) {
 	if got.IngestWorkers != 2 {
 		t.Errorf("IngestWorkers = %d, want 2", got.IngestWorkers)
 	}
+	if got.ReporterStaleThreshold.String() != "720h0m0s" {
+		t.Errorf("ReporterStaleThreshold = %v, want 720h0m0s", got.ReporterStaleThreshold)
+	}
+	if got.ShutdownTimeout.String() != "30s" {
+		t.Errorf("ShutdownTimeout = %v, want 30s", got.ShutdownTimeout)
+	}
+	if got.RetentionDays != 365 {
+		t.Errorf("RetentionDays = %d, want 365", got.RetentionDays)
+	}
+	if got.Environment != "development" {
+		t.Errorf("Environment = %q, want development", got.Environment)
+	}
+	if got.GraphQLEnabled {
+		t.Error("GraphQLEnabled = true, want false by default")
+	}
+	if got.IsProduction() {
+		t.Error("IsProduction() = true, want false by default")
+	}
+	if got.MetricsEnabled {
+		t.Error("MetricsEnabled = true, want false by default")
+	}
 }
 
 func TestLoadIngestWorkers(t *testing.T) {
@@ -325,23 +461,32 @@ func TestLoadIngestWorkers(t *testing.T) {
 	}
 	if got.IngestWorkers != 1 {
 		t.Errorf("IngestWorkers = %d, want 1", got.IngestWorkers)
-	if got.ReporterStaleThreshold.String() != "720h0m0s" {
-		t.Errorf("ReporterStaleThreshold = %v, want 720h0m0s", got.ReporterStaleThreshold)
-	if got.ShutdownTimeout.String() != "30s" {
-		t.Errorf("ShutdownTimeout = %v, want 30s", got.ShutdownTimeout)
-	if got.RetentionDays != 365 {
-		t.Errorf("RetentionDays = %d, want 365", got.RetentionDays)
 	}
-	if got.Environment != "development" {
-		t.Errorf("Environment = %q, want development", got.Environment)
+}
+
+func TestLoadDatabaseReadReplica(t *testing.T) {
+	setBase(t)
+	t.Setenv("DATABASE_READ_REPLICA_URL", "postgresql://replica@db:5432/plimsoll")
+	t.Setenv("DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME", "/plimsoll/replica-db")
+
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got.GraphQLEnabled {
-		t.Error("GraphQLEnabled = true, want false by default")
+	if got.DatabaseReadReplicaURL != "postgresql://replica@db:5432/plimsoll" ||
+		got.DatabaseReadReplicaPasswordName != "/plimsoll/replica-db" {
+		t.Fatalf("read replica config = %+v", got)
 	}
-	if got.IsProduction() {
-		t.Error("IsProduction() = true, want false by default")
-	if got.MetricsEnabled {
-		t.Error("MetricsEnabled = true, want false by default")
+
+	t.Setenv("DATABASE_READ_REPLICA_URL", "https://not-postgres.example")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "DATABASE_READ_REPLICA_URL") {
+		t.Fatalf("want invalid replica URL error, got %v", err)
+	}
+
+	setBase(t)
+	t.Setenv("DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME", "/plimsoll/replica-db")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "requires DATABASE_READ_REPLICA_URL") {
+		t.Fatalf("want replica password without URL error, got %v", err)
 	}
 }
 
@@ -451,9 +596,6 @@ func TestWebhookConfig(t *testing.T) {
 
 	t.Setenv("WEBHOOK_ADMIN_TOKEN", "token")
 	t.Setenv("WEBHOOK_SIGNING_SECRET", "secret")
-func TestReporterStaleThresholdConfiguration(t *testing.T) {
-	setBase(t)
-	t.Setenv("REPORTER_STALE_THRESHOLD", "48h")
 	got, err := Load()
 	if err != nil {
 		t.Fatal(err)
@@ -468,6 +610,16 @@ func TestReporterStaleThresholdConfiguration(t *testing.T) {
 	}
 	if got.WebhookInterval.String() != "1m0s" {
 		t.Errorf("WebhookInterval = %v, want 1m0s", got.WebhookInterval)
+	}
+}
+
+func TestReporterStaleThresholdConfiguration(t *testing.T) {
+	setBase(t)
+	t.Setenv("REPORTER_STALE_THRESHOLD", "48h")
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got.ReporterStaleThreshold.String() != "48h0m0s" {
 		t.Errorf("ReporterStaleThreshold = %v, want 48h0m0s", got.ReporterStaleThreshold)
 	}
@@ -484,6 +636,28 @@ func TestReporterStaleThresholdConfiguration(t *testing.T) {
 	t.Setenv("REPORTER_STALE_THRESHOLD", "-1h")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "must not be negative") {
 		t.Fatalf("want negative threshold error, got %v", err)
+	}
+}
+
+func TestReconcileIntervalCanBeDisabled(t *testing.T) {
+	setBase(t)
+	t.Setenv("RECONCILE_INTERVAL", "0")
+	got, err := Load()
+	if err != nil {
+		t.Fatalf("Load() with RECONCILE_INTERVAL=0: %v", err)
+	}
+	if got.ReconcileInterval != 0 {
+		t.Fatalf("ReconcileInterval = %v, want 0", got.ReconcileInterval)
+	}
+
+	t.Setenv("RECONCILE_INTERVAL", "-1m")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "must not be negative") {
+		t.Fatalf("negative RECONCILE_INTERVAL error = %v", err)
+	}
+
+	t.Setenv("RECONCILE_INTERVAL", "500ms")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "at least 1s") {
+		t.Fatalf("short RECONCILE_INTERVAL error = %v", err)
 	}
 }
 
@@ -594,7 +768,7 @@ func TestDecimalCheckEnabled(t *testing.T) {
 // trailing whitespace trimmed, as a secret mounted by Docker or Kubernetes
 // typically ends in a newline.
 func TestPosterSecretFromFile(t *testing.T) {
-	const secret = "SCZANGBA5TTPJQS62SL7TURZT5FSZMR3TCZDWNBEBGCMQK3JLYLUVRMJ"
+	const secret = "SDI77RAE3QGECMUTGLLQMK47XU4ENI4I364MHOYZJLFLSSOWGOV5BR4B"
 	path := filepath.Join(t.TempDir(), "poster_secret")
 	if err := os.WriteFile(path, []byte(secret+"\n\r\n \t"), 0o600); err != nil {
 		t.Fatal(err)
@@ -632,6 +806,10 @@ func TestPosterSecretBothSet(t *testing.T) {
 	for _, want := range []string{"SUPPLY_POSTER_SECRET", "SUPPLY_POSTER_SECRET_FILE"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error = %q, want it to mention %q", err.Error(), want)
+		}
+	}
+}
+
 // TestReportTableListsEveryVariable checks that a valid environment still
 // produces a full four-column table.
 func TestReportTableListsEveryVariable(t *testing.T) {
@@ -670,7 +848,7 @@ func TestPosterSecretFileMissing(t *testing.T) {
 // TestStringOmitsSecret verifies that formatting a Config never reveals the
 // poster secret, whether it came from the environment or a file.
 func TestStringOmitsSecret(t *testing.T) {
-	const secret = "SCZANGBA5TTPJQS62SL7TURZT5FSZMR3TCZDWNBEBGCMQK3JLYLUVRMJ"
+	const secret = "SDI77RAE3QGECMUTGLLQMK47XU4ENI4I364MHOYZJLFLSSOWGOV5BR4B"
 
 	t.Run("environment", func(t *testing.T) {
 		setBase(t)
@@ -701,6 +879,8 @@ func TestStringOmitsSecret(t *testing.T) {
 			t.Errorf("Config formatted with %%+v leaks the secret: %s", s)
 		}
 	})
+}
+
 // TestReportRedactsSecretValues checks that no secret reaches the table.
 func TestReportRedactsSecretValues(t *testing.T) {
 	setBase(t)
@@ -776,6 +956,8 @@ func TestValidateRejectsBadOptionalValues(t *testing.T) {
 		name, value, want string
 	}{
 		{"PORT", "70000", "PORT"},
+		{"GRPC_PORT", "70000", "GRPC_PORT"},
+		{"GRPC_PORT", "nope", "GRPC_PORT"},
 		{"STELLAR_RPC_URL", "not-a-url", "STELLAR_RPC_URL"},
 		{"HORIZON_CHECK_URL", "ftp://example.org", "HORIZON_CHECK_URL"},
 		{"KEEP_AWAKE_URL", "localhost:8080", "KEEP_AWAKE_URL"},
@@ -811,6 +993,52 @@ func TestEnvExampleDocumentsEveryVariable(t *testing.T) {
 	for _, f := range report.Fields {
 		if !strings.Contains(file, f.Name+"=") {
 			t.Errorf(".env.example does not document %s", f.Name)
+		}
+	}
+}
+
+func TestRequestLimitsAndQueryCache(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MaxRequestBodyBytes != 1<<20 {
+		t.Errorf("MaxRequestBodyBytes = %d, want 1 MiB", got.MaxRequestBodyBytes)
+	}
+	if got.QueryCacheTTL != 30*time.Second {
+		t.Errorf("QueryCacheTTL = %s, want 30s", got.QueryCacheTTL)
+	}
+	if got.RPCFailoverCooldown != 30*time.Second {
+		t.Errorf("RPCFailoverCooldown = %s, want 30s", got.RPCFailoverCooldown)
+	}
+
+	setBase(t)
+	t.Setenv("MAX_REQUEST_BODY_BYTES", "2048")
+	t.Setenv("QUERY_CACHE_TTL", "15s")
+	t.Setenv("QUERY_CACHE_TTLS", "/v1/stats=60s, /v1/assets=0s")
+	t.Setenv("RPC_FAILOVER_COOLDOWN", "0")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.MaxRequestBodyBytes != 2048 || got.QueryCacheTTL != 15*time.Second || got.RPCFailoverCooldown != 0 {
+		t.Fatalf("unexpected limits: body=%d ttl=%s cooldown=%s", got.MaxRequestBodyBytes, got.QueryCacheTTL, got.RPCFailoverCooldown)
+	}
+	if got.QueryCacheTTLs["/v1/stats"] != time.Minute || got.QueryCacheTTLs["/v1/assets"] != 0 {
+		t.Fatalf("QueryCacheTTLs = %v", got.QueryCacheTTLs)
+	}
+
+	for _, tc := range []struct{ name, value string }{
+		{"MAX_REQUEST_BODY_BYTES", "-1"},
+		{"QUERY_CACHE_TTL", "nope"},
+		{"QUERY_CACHE_TTLS", "bad-pattern"},
+		{"RPC_FAILOVER_COOLDOWN", "-1s"},
+	} {
+		setBase(t)
+		t.Setenv(tc.name, tc.value)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), tc.name) {
+			t.Errorf("%s=%q: want an error naming it, got %v", tc.name, tc.value, err)
 		}
 	}
 }
@@ -892,14 +1120,17 @@ func (s *stubProvider) Close() error { return nil }
 // values and that an unnamed one keeps its environment fallback.
 func TestResolveSecrets(t *testing.T) {
 	p := &stubProvider{values: map[string]string{
-		"/plimsoll/poster": "poster-from-backend",
-		"/plimsoll/db":     "db-from-backend",
+		"/plimsoll/poster":     "poster-from-backend",
+		"/plimsoll/db":         "db-from-backend",
+		"/plimsoll/replica-db": "replica-db-from-backend",
 	}}
 	cfg := Config{
-		SecretsProvider:      secrets.SSM,
-		PosterSecret:         "poster-from-env",
-		PosterSecretName:     "/plimsoll/poster",
-		DatabasePasswordName: "/plimsoll/db",
+		SecretsProvider:                 secrets.SSM,
+		PosterSecret:                    "poster-from-env",
+		PosterSecretName:                "/plimsoll/poster",
+		DatabasePasswordName:            "/plimsoll/db",
+		DatabaseReadReplicaURL:          "postgres://replica@db/plimsoll",
+		DatabaseReadReplicaPasswordName: "/plimsoll/replica-db",
 	}
 	if err := cfg.ResolveSecrets(context.Background(), p); err != nil {
 		t.Fatalf("ResolveSecrets: %v", err)
@@ -909,6 +1140,24 @@ func TestResolveSecrets(t *testing.T) {
 	}
 	if cfg.DatabasePassword != "db-from-backend" {
 		t.Errorf("DatabasePassword = %q, want the backend value", cfg.DatabasePassword)
+	}
+	if cfg.DatabaseReadReplicaPassword != "replica-db-from-backend" {
+		t.Errorf("DatabaseReadReplicaPassword = %q, want the backend value", cfg.DatabaseReadReplicaPassword)
+	}
+}
+
+func TestResolveSecretsReportsReplicaSecretFailure(t *testing.T) {
+	p := &stubProvider{err: errors.New("access denied")}
+	cfg := Config{
+		DatabaseReadReplicaURL:          "postgres://replica@db/plimsoll",
+		DatabaseReadReplicaPasswordName: "/plimsoll/replica-db",
+	}
+	err := cfg.ResolveSecrets(context.Background(), p)
+	if err == nil || !strings.Contains(err.Error(), "DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME") {
+		t.Fatalf("want replica password lookup error, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "/plimsoll/replica-db") {
+		t.Fatalf("replica secret error should name its key: %v", err)
 	}
 }
 
@@ -963,27 +1212,37 @@ func TestResolveSecretsRejectsNilProvider(t *testing.T) {
 // whether credentials are set but never their values.
 func TestConfigLogValueRedactsCredentials(t *testing.T) {
 	cfg := Config{
-		Network:              "testnet",
-		SecretsProvider:      secrets.SSM,
-		DatabaseURL:          "postgres://plimsoll:db-password-value@db:5432/plimsoll",
-		PosterSecret:         "poster-secret-value",
-		DatabasePassword:     "db-password-value",
-		WebhookAdminToken:    "admin-token-value",
-		WebhookEncryptionKey: "encryption-key-value",
+		Network:                     "testnet",
+		SecretsProvider:             secrets.SSM,
+		DatabaseURL:                 "postgres://plimsoll:db-password-value@db:5432/plimsoll",
+		DatabaseReadReplicaURL:      "postgres://plimsoll:replica-db-password-value@replica:5432/plimsoll",
+		PosterSecret:                "poster-secret-value",
+		DatabasePassword:            "db-password-value",
+		DatabaseReadReplicaPassword: "replica-db-password-value",
+		WebhookAdminToken:           "admin-token-value",
+		WebhookEncryptionKey:        "encryption-key-value",
 	}
 	var buf bytes.Buffer
 	slog.New(slog.NewJSONHandler(&buf, nil)).Info("config", "config", cfg)
 	out := buf.String()
-	for _, leaked := range []string{"poster-secret-value", "db-password-value", "admin-token-value", "encryption-key-value", "postgres://"} {
+	for _, leaked := range []string{"poster-secret-value", "db-password-value", "replica-db-password-value", "admin-token-value", "encryption-key-value", "postgres://"} {
 		if strings.Contains(out, leaked) {
 			t.Errorf("log output %q leaks %q", out, leaked)
 		}
 	}
-	for _, want := range []string{`"poster_secret_set":true`, `"database_password_set":true`, `"secrets_provider":"ssm"`} {
+	for _, want := range []string{`"poster_secret_set":true`, `"database_password_set":true`, `"database_read_replica_url_set":true`, `"database_read_replica_password_set":true`, `"secrets_provider":"ssm"`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("log output %q missing %q", out, want)
 		}
 	}
+	formatted := fmt.Sprint(cfg)
+	for _, leaked := range []string{"postgres://", "db-password-value", "replica-db-password-value"} {
+		if strings.Contains(formatted, leaked) {
+			t.Errorf("Config.String() output %q leaks %q", formatted, leaked)
+		}
+	}
+}
+
 func TestRetentionDaysAndGraphQL(t *testing.T) {
 	t.Run("zero keeps forever", func(t *testing.T) {
 		setBase(t)
@@ -1051,6 +1310,7 @@ func TestRetentionDaysAndGraphQL(t *testing.T) {
 		}
 	})
 }
+
 func TestLoadLogLevelsFallbackAndOverrides(t *testing.T) {
 	setBase(t)
 	t.Setenv("LOG_LEVEL", "warn")
@@ -1092,6 +1352,9 @@ func TestParseLogLevel(t *testing.T) {
 		if got := ParseLogLevel(tc.in); got != tc.want {
 			t.Errorf("ParseLogLevel(%q) = %v, want %v", tc.in, got, tc.want)
 		}
+	}
+}
+
 func TestRPCEndpointsListTheConfiguredURLFirst(t *testing.T) {
 	setBase(t)
 	t.Setenv("STELLAR_RPC_URL", "https://primary.example")
@@ -1136,5 +1399,124 @@ func TestMaxRPCDriftLedgers(t *testing.T) {
 	t.Setenv("MAX_RPC_DRIFT_LEDGERS", "-1")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MAX_RPC_DRIFT_LEDGERS") {
 		t.Fatalf("want an error naming MAX_RPC_DRIFT_LEDGERS, got %v", err)
+	}
+}
+
+func TestEventFilterConfiguration(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil || !got.EventFilter.All() {
+		t.Fatalf("default filter = %v, %v; want every type", got.EventFilter.Names(), err)
+	}
+
+	t.Setenv("INGEST_EVENT_TYPES", "asset_listed,reserve_posted")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.EventFilter.Allows("reserve_posted") || got.EventFilter.Allows("supply_posted") {
+		t.Fatalf("filter = %v", got.EventFilter.Names())
+	}
+
+	// The poster decides whether to post from the snapshots it has indexed.
+	t.Setenv("SUPPLY_POSTER_SECRET", keypair.MustRandom().Seed())
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "must include supply_posted") {
+		t.Fatalf("posting without supply_posted: err = %v", err)
+	}
+
+	t.Setenv("INGEST_EVENT_TYPES", "nonsense")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "INGEST_EVENT_TYPES") {
+		t.Fatalf("unknown type: err = %v", err)
+	}
+}
+
+func TestDatabasePoolAndMigrationConfiguration(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatabasePoolMaxConns != 0 || got.DatabasePoolMaxConnIdleTime != 30*time.Minute || !got.DatabaseAutoMigrate {
+		t.Fatalf("defaults = max_conns %d, idle %v, auto_migrate %v", got.DatabasePoolMaxConns, got.DatabasePoolMaxConnIdleTime, got.DatabaseAutoMigrate)
+	}
+
+	t.Setenv("DATABASE_POOL_MAX_CONNS", "20")
+	t.Setenv("DATABASE_POOL_MAX_CONN_IDLE_TIME", "5m")
+	t.Setenv("DATABASE_AUTO_MIGRATE", "false")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatabasePoolMaxConns != 20 || got.DatabasePoolMaxConnIdleTime != 5*time.Minute || got.DatabaseAutoMigrate {
+		t.Fatalf("configured = max_conns %d, idle %v, auto_migrate %v", got.DatabasePoolMaxConns, got.DatabasePoolMaxConnIdleTime, got.DatabaseAutoMigrate)
+	}
+
+	for name, value := range map[string]string{
+		"DATABASE_POOL_MAX_CONNS":          "-1",
+		"DATABASE_POOL_MAX_CONN_IDLE_TIME": "-5m",
+		"DATABASE_AUTO_MIGRATE":            "maybe",
+	} {
+		t.Run(name, func(t *testing.T) {
+			setBase(t)
+			t.Setenv(name, value)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("%s=%q: err = %v, want an error naming it", name, value, err)
+			}
+		})
+	}
+}
+
+func TestDatabaseRetryConfiguration(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatabaseConnectRetries != 5 || got.DatabaseRetryBaseDelay != 200*time.Millisecond || got.DatabaseRetryMaxDelay != 5*time.Second {
+		t.Fatalf("defaults = attempts %d, base %v, max %v", got.DatabaseConnectRetries, got.DatabaseRetryBaseDelay, got.DatabaseRetryMaxDelay)
+	}
+
+	t.Setenv("DATABASE_CONNECT_RETRIES", "8")
+	t.Setenv("DATABASE_RETRY_BASE_DELAY", "1s")
+	t.Setenv("DATABASE_RETRY_MAX_DELAY", "30s")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.DatabaseConnectRetries != 8 || got.DatabaseRetryBaseDelay != time.Second || got.DatabaseRetryMaxDelay != 30*time.Second {
+		t.Fatalf("configured = attempts %d, base %v, max %v", got.DatabaseConnectRetries, got.DatabaseRetryBaseDelay, got.DatabaseRetryMaxDelay)
+	}
+
+	for name, value := range map[string]string{
+		"DATABASE_CONNECT_RETRIES":  "-1",
+		"DATABASE_RETRY_BASE_DELAY": "-1s",
+		"DATABASE_RETRY_MAX_DELAY":  "soon",
+	} {
+		t.Run(name, func(t *testing.T) {
+			setBase(t)
+			t.Setenv(name, value)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("%s=%q: err = %v, want an error naming it", name, value, err)
+			}
+		})
+	}
+}
+
+func TestAPIKeyAuthEnabledConfiguration(t *testing.T) {
+	setBase(t)
+	got, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.APIKeyAuthEnabled {
+		t.Fatal("APIKeyAuthEnabled = true by default, want false")
+	}
+	t.Setenv("API_KEY_AUTH_ENABLED", "true")
+	got, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.APIKeyAuthEnabled {
+		t.Fatal("APIKeyAuthEnabled = false with API_KEY_AUTH_ENABLED=true")
 	}
 }

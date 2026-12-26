@@ -4,6 +4,7 @@ import (
 	"time"
 
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
+	"github.com/stellar/go-stellar-sdk/xdr"
 )
 
 // RawEvent is a contract event exactly as RPC returned it, before decoding.
@@ -20,11 +21,19 @@ type RawEvent struct {
 	TxHash   string
 	TopicXDR []string
 	ValueXDR string
+	// ProtocolVersion is read out of ValueXDR so stored events can be selected
+	// by version; nil when the event carries none.
+	ProtocolVersion *string
 }
 
 // NewRawEvent keeps the parts of an RPC event that Decode reads.
 func NewRawEvent(e protocol.EventInfo) RawEvent {
 	closedAt, _ := time.Parse(time.RFC3339, e.LedgerClosedAt)
+	var version *string
+	var value xdr.ScVal
+	if e.ValueXDR != "" && xdr.SafeUnmarshalBase64(e.ValueXDR, &value) == nil {
+		version = protocolVersion(value)
+	}
 	return RawEvent{
 		ID:       e.ID,
 		Contract: e.ContractID,
@@ -33,6 +42,35 @@ func NewRawEvent(e protocol.EventInfo) RawEvent {
 		TxHash:   e.TransactionHash,
 		TopicXDR: e.TopicXDR,
 		ValueXDR: e.ValueXDR,
+
+		ProtocolVersion: version,
+	}
+}
+
+// FailedEvent is a raw event whose decoding failed. It travels through the
+// same page as decoded events so ingestion records it in the dead letter queue
+// and still advances past it (#306).
+type FailedEvent struct {
+	Meta
+	Raw   RawEvent
+	Error string
+}
+
+// NewFailedEvent wraps the raw form of an event that could not be decoded.
+func NewFailedEvent(e protocol.EventInfo, err error) FailedEvent {
+	raw := NewRawEvent(e)
+	closedAt, _ := time.Parse(time.RFC3339, e.LedgerClosedAt)
+	return FailedEvent{
+		Meta: Meta{
+			ID:              e.ID,
+			Ledger:          uint32(e.Ledger),
+			ClosedAt:        closedAt.UTC(),
+			TxHash:          e.TransactionHash,
+			Contract:        e.ContractID,
+			ProtocolVersion: raw.ProtocolVersion,
+		},
+		Raw:   raw,
+		Error: err.Error(),
 	}
 }
 

@@ -17,6 +17,9 @@ const (
 	EventReporterSet             = "reporter_set"
 	EventReporterMetadataUpdated = "reporter_metadata_updated"
 	EventReporterRevoked         = "reporter_revoked"
+	EventReporterSuspended       = "reporter_suspended"
+	EventThresholdsUpdated       = "thresholds_updated"
+	EventStakeChanged            = "stake_changed"
 )
 
 // Meta is common to every event.
@@ -26,6 +29,9 @@ type Meta struct {
 	ClosedAt time.Time
 	TxHash   string
 	Contract string
+	// ProtocolVersion is the semver the event says it was written under, nil
+	// when it does not say.
+	ProtocolVersion *string
 }
 
 // EventMeta returns the metadata every Plimsoll event carries, so callers can
@@ -58,6 +64,9 @@ type ReservePosted struct {
 	Reporter string
 	DocHash  string
 	DocURI   string
+	// ProofHash is the merkle root of the reserve evidence, nil when the report
+	// carries none.
+	ProofHash *string
 }
 
 type ReporterSet struct {
@@ -78,6 +87,20 @@ type ReporterMetadataUpdated struct {
 type ReporterRevoked struct {
 	Meta
 	Reporter string
+}
+
+type ReporterSuspended struct {
+	Meta
+	Reporter string
+}
+
+// StakeChanged is a change to the stake the registry tracks for a reporter,
+// raised by top_up_stake, reduce_stake and, with NewStake zero, revoke.
+type StakeChanged struct {
+	Meta
+	Reporter string
+	OldStake *big.Int
+	NewStake *big.Int
 }
 
 type ThresholdsUpdated struct {
@@ -113,15 +136,27 @@ func Decode(e protocol.EventInfo) (any, error) {
 		ClosedAt: closedAt.UTC(),
 		TxHash:   e.TransactionHash,
 		Contract: e.ContractID,
+
+		ProtocolVersion: protocolVersion(value),
 	}
 
 	d := decoder{topics: topics}
 	switch name {
+	case EventReportDisputed, EventDisputeResolved, EventBondLocked, EventBondReleased:
+		return d.dispute(name, meta, value)
+	case EventAssetGroupSet, EventAssetGroupRemoved, EventGroupCoverageUpdated:
+		return d.assetGroup(name, meta, value), nil
+	case EventUpgradeProposed, EventUpgradeExecuted, EventUpgradeCancelled:
+		return d.upgrade(name, meta, value)
 	case EventAssetListed:
 		f := d.fields(value)
 		out := AssetListed{Meta: meta, SAC: d.topicAddr(1)}
 		out.Code = d.str(f, "code")
 		out.Issuer = d.addr(f, "issuer")
+		return out, d.wrap(e.ID, name)
+	case EventAssetAliased, EventAssetTagsUpdated, EventAssetFrozen, EventAssetUnfrozen:
+		// Succession, tags and freezes (asset_events.go).
+		out := decodeAssetEvent(name, meta, &d, value)
 		return out, d.wrap(e.ID, name)
 	case EventSupplyPosted:
 		f := d.fields(value)
@@ -139,6 +174,7 @@ func Decode(e protocol.EventInfo) (any, error) {
 		out.Reporter = d.addr(f, "reporter")
 		out.DocHash = d.hex(f, "doc_hash")
 		out.DocURI = d.str(f, "doc_uri")
+		out.ProofHash = proofHash(meta.ID, f)
 		return out, d.wrap(e.ID, name)
 	case EventReporterSet:
 		f := d.fields(value)
@@ -156,9 +192,21 @@ func Decode(e protocol.EventInfo) (any, error) {
 	case EventReporterRevoked:
 		out := ReporterRevoked{Meta: meta, Reporter: d.topicAddr(1)}
 		return out, d.wrap(e.ID, name)
-	case EventThresholdsUpdated, EventThresholdsUpdated_:
+	case EventReporterSuspended:
+		out := ReporterSuspended{Meta: meta, Reporter: d.topicAddr(1)}
+		return out, d.wrap(e.ID, name)
+	case EventStakeChanged:
+		f := d.fields(value)
+		out := StakeChanged{Meta: meta, Reporter: d.topicAddr(1)}
+		out.OldStake = d.i128(f, "old_stake")
+		out.NewStake = d.i128(f, "new_stake")
+		return out, d.wrap(e.ID, name)
+	case EventThresholdsUpdated:
 		return ThresholdsUpdated{Meta: meta}, d.wrap(e.ID, name)
 	default:
+		if ev, ok := decodeRegistryEvent(name, meta, &d, value); ok {
+			return ev, d.wrap(e.ID, name)
+		}
 		return nil, nil
 	}
 }

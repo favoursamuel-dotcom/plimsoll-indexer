@@ -17,6 +17,7 @@ import (
 	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
 	"github.com/stellar/go-stellar-sdk/xdr"
 
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/coverage"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/store"
 )
@@ -104,7 +105,7 @@ func supplyPostedPage(t *testing.T) []protocol.EventInfo {
 }
 
 func TestDecodePageKeepsEventsWithoutSuccessFlag(t *testing.T) {
-	raw, decoded, err := decodePage(supplyPostedPage(t))
+	raw, decoded, err := decodePage(supplyPostedPage(t), soroban.EventFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +129,7 @@ func TestDecodePageKeepsEventsWithoutSuccessFlag(t *testing.T) {
 func TestDecodePageKeepsUntrackedEventsRaw(t *testing.T) {
 	page := supplyPostedPage(t)
 	page[0].TopicXDR[0] = b64(t, symVal(t, "admin_transferred"))
-	raw, decoded, err := decodePage(page)
+	raw, decoded, err := decodePage(page, soroban.EventFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,10 +160,14 @@ type fakeRPC struct {
 	asked   []string
 	oldest  uint32
 	askedSL []uint32
+	limits  []uint
 }
 
 func (f *fakeRPC) GetEvents(_ context.Context, req protocol.GetEventsRequest) (protocol.GetEventsResponse, error) {
 	key := ""
+	if req.Pagination != nil {
+		f.limits = append(f.limits, req.Pagination.Limit)
+	}
 	if req.Pagination != nil && req.Pagination.Cursor != nil {
 		key = req.Pagination.Cursor.String()
 	}
@@ -191,17 +196,13 @@ func (f *fakeRPC) GetLatestLedger(context.Context) (protocol.GetLatestLedgerResp
 }
 
 type fakeStore struct {
-	progress store.Progress
-	raw      [][]soroban.RawEvent
-	applied  [][]any
-	names    []string
-	cursors  []string
-	ledgers  []uint32
-	replayed [][]any
 	progress     store.Progress
+	raw          [][]soroban.RawEvent
 	applied      [][]any
+	names        []string
 	cursors      []string
 	ledgers      []uint32
+	replayed     [][]any
 	reports      []store.ReporterLatestReport
 	reportErr    error
 	reportChecks int
@@ -220,12 +221,22 @@ func (f *fakeStore) ApplyEvents(_ context.Context, name, cursor string, ledger u
 	return nil
 }
 
+func (f *fakeStore) TryIngestStreamLock(context.Context, string) (func(), bool, error) {
+	return func() {}, true, nil
+}
+
 func (f *fakeStore) ApplyReplayEvents(_ context.Context, events []any) (store.ReplaySummary, error) {
 	f.replayed = append(f.replayed, events)
 	return store.SummarizeReplay(events), nil
+}
+
 func (f *fakeStore) LatestReporterReports(context.Context) ([]store.ReporterLatestReport, error) {
 	f.reportChecks++
 	return f.reports, f.reportErr
+}
+
+func (f *fakeStore) SupplyHistory(context.Context, string, int) ([]coverage.Supply, error) {
+	return nil, nil
 }
 
 func newIngester(rpc *fakeRPC, db *fakeStore) *Ingester {
@@ -282,6 +293,57 @@ func TestRunSkipsStaleReporterCheckWhenDisabled(t *testing.T) {
 	}
 	if db.reportChecks != 0 {
 		t.Errorf("stale reporter check called %d times, want none when disabled", db.reportChecks)
+	}
+}
+
+type blockedWriteCapacityStore struct {
+	*fakeStore
+	waiting chan struct{}
+	release chan struct{}
+}
+
+func (s *blockedWriteCapacityStore) WaitForWriteCapacity(ctx context.Context) error {
+	close(s.waiting)
+	select {
+	case <-s.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestRunWaitsForWriteCapacityBeforeFetchingEvents(t *testing.T) {
+	rpc := &fakeRPC{latest: 100}
+	db := &blockedWriteCapacityStore{
+		fakeStore: &fakeStore{progress: store.Progress{Cursor: "0023421401557905408-0000000000"}},
+		waiting:   make(chan struct{}),
+		release:   make(chan struct{}),
+	}
+	in := newIngester(rpc, db.fakeStore)
+	in.Store = db
+
+	done := make(chan error, 1)
+	go func() { done <- in.Run(context.Background()) }()
+	select {
+	case <-db.waiting:
+	case <-time.After(time.Second):
+		t.Fatal("ingestion did not check database write capacity")
+	}
+	if len(rpc.asked) != 0 {
+		t.Fatalf("requested events while write capacity was blocked: %v", rpc.asked)
+	}
+
+	close(db.release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not resume after write capacity returned")
+	}
+	if len(rpc.asked) != 1 {
+		t.Fatalf("requested %d event pages after capacity returned, want 1", len(rpc.asked))
 	}
 }
 
@@ -404,7 +466,11 @@ func (s *eventTrackingStore) Progress(context.Context, string) (store.Progress, 
 	return store.Progress{}, nil
 }
 
-func (s *eventTrackingStore) ApplyEvents(_ context.Context, name, _ string, _ uint32, _ []soroban.RawEvent, events []any) error {
+func (s *eventTrackingStore) TryIngestStreamLock(context.Context, string) (func(), bool, error) {
+	return func() {}, true, nil
+}
+
+func (s *eventTrackingStore) ApplyEvents(_ context.Context, name, _ string, _ uint32, raw []soroban.RawEvent, events []any) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.names[name] = true
@@ -417,6 +483,14 @@ func (s *eventTrackingStore) ApplyEvents(_ context.Context, name, _ string, _ ui
 		s.eventIDs[supply.ID]++
 	}
 	return nil
+}
+
+func (s *eventTrackingStore) LatestReporterReports(context.Context) ([]store.ReporterLatestReport, error) {
+	return nil, nil
+}
+
+func (s *eventTrackingStore) SupplyHistory(context.Context, string, int) ([]coverage.Supply, error) {
+	return nil, nil
 }
 
 func TestIngesterRunsContractStreamsConcurrentlyWithoutDuplicates(t *testing.T) {
@@ -491,17 +565,23 @@ func TestRunStoresEveryEventRaw(t *testing.T) {
 	}
 	if len(db.applied) != 1 || len(db.applied[0]) != 1 {
 		t.Fatalf("want one typed row, got %v", db.applied)
+	}
+}
+
 type testLogHandler struct {
 	records []slog.Record
 }
 
 func (h *testLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+
 func (h *testLogHandler) Handle(_ context.Context, r slog.Record) error {
 	h.records = append(h.records, r)
 	return nil
 }
+
 func (h *testLogHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
-func (h *testLogHandler) WithGroup(string) slog.Handler      { return h }
+
+func (h *testLogHandler) WithGroup(string) slog.Handler { return h }
 
 func TestFailoverToNextEndpointOnConnectionFailure(t *testing.T) {
 	page := supplyPostedPage(t)
@@ -639,5 +719,105 @@ func TestFailoverGetLatestLedger(t *testing.T) {
 	}
 	if !warnFound {
 		t.Error("expected failover to be logged at WARN level")
+	}
+}
+
+// A filtered event is kept raw, so a wider filter can be applied with replay.
+func TestDecodePageFilterKeepsRawEvents(t *testing.T) {
+	filter, err := soroban.ParseEventFilter("asset_listed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, decoded, err := decodePage(supplyPostedPage(t), filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) != 1 || len(decoded) != 0 {
+		t.Fatalf("raw = %d, decoded = %d; want 1 and 0", len(raw), len(decoded))
+	}
+}
+
+func TestIngesterResumesFromLastCommittedLedgerAfterCrash(t *testing.T) {
+	rpc := &fakeRPC{latest: 5468159, oldest: 5347200}
+	db := &fakeStore{progress: store.Progress{ScannedLedger: 5400000, Cursor: ""}}
+	in := newIngester(rpc, db)
+	if err := in.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(db.applied) != 1 {
+		t.Fatalf("applied %d pages, want 1", len(db.applied))
+	}
+	// startLedgerFrom probes latest first, then asks for the committed ledger.
+	if len(rpc.askedSL) < 2 || rpc.askedSL[len(rpc.askedSL)-1] != 5400000 {
+		t.Fatalf("start ledgers = %v, want last = 5400000 (last committed ledger)", rpc.askedSL)
+	}
+}
+
+func TestIngesterRecoversFromUnreadableCursor(t *testing.T) {
+	rpc := &fakeRPC{latest: 5468159, oldest: 5347200, pages: map[string]protocol.GetEventsResponse{}}
+	db := &fakeStore{progress: store.Progress{ScannedLedger: 5400121, Cursor: "not-a-cursor"}}
+	in := newIngester(rpc, db)
+	if err := in.Run(context.Background()); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if len(db.applied) != 1 {
+		t.Fatalf("applied %d pages, want 1", len(db.applied))
+	}
+	if len(rpc.askedSL) < 2 || rpc.askedSL[len(rpc.askedSL)-1] != 5400121 {
+		t.Fatalf("start ledgers = %v, want last = 5400121 (last committed ledger)", rpc.askedSL)
+	}
+}
+
+func TestFailoverSkipsEndpointDuringCooldown(t *testing.T) {
+	rpc0 := &fakeRPC{latest: 5468159, oldest: 5347200, errs: map[string]error{"latest": errors.New("down")}}
+	rpc1 := &fakeRPC{latest: 5468159, oldest: 5347200}
+	in := &Ingester{
+		RPCs:             []EventSource{rpc0, rpc1},
+		RPCURLs:          []string{"http://rpc0", "http://rpc1"},
+		Log:              slog.New(slog.NewTextHandler(io.Discard, nil)),
+		FailoverCooldown: time.Hour,
+	}
+	if _, err := in.getLatestLedger(context.Background()); err != nil {
+		t.Fatalf("first call: %v", err)
+	}
+	before := len(rpc0.asked) + len(rpc0.askedSL)
+	if _, err := in.getLatestLedger(context.Background()); err != nil {
+		t.Fatalf("second call: %v", err)
+	}
+	after := len(rpc0.asked) + len(rpc0.askedSL)
+	if after != before {
+		t.Fatalf("failed endpoint was retried during cooldown: calls %d -> %d", before, after)
+	}
+	if in.currentRPC != 1 {
+		t.Fatalf("currentRPC = %d, want 1", in.currentRPC)
+	}
+}
+
+func TestDecodePageDeadLettersMalformedEvent(t *testing.T) {
+	page := supplyPostedPage(t)
+	bad := page[0]
+	bad.ID = "bad-event"
+	bad.ValueXDR = "not-valid-xdr"
+	page = append(page, bad)
+
+	raw, decoded, err := decodePage(page, soroban.EventFilter{})
+	if err != nil {
+		t.Fatalf("decodePage: %v", err)
+	}
+	if len(raw) != 2 {
+		t.Fatalf("raw = %d, want 2", len(raw))
+	}
+	if len(decoded) != 2 {
+		t.Fatalf("decoded = %d, want 2", len(decoded))
+	}
+	if _, ok := decoded[0].(soroban.SupplyPosted); !ok {
+		t.Fatalf("first event = %T, want SupplyPosted", decoded[0])
+	}
+	failed, ok := decoded[1].(soroban.FailedEvent)
+	if !ok {
+		t.Fatalf("second event = %T, want FailedEvent", decoded[1])
+	}
+	if failed.Raw.ID != "bad-event" || failed.Error == "" || failed.Ledger != uint32(bad.Ledger) {
+		t.Errorf("failed event = %+v", failed)
 	}
 }

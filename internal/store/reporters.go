@@ -3,35 +3,23 @@ package store
 import (
 	"context"
 	"fmt"
-	"time"
 )
 
-type Reporter struct {
-	Reporter   string    `json:"reporter"`
-	Tier       int       `json:"tier"`
-	LastPostAt time.Time `json:"last_post_at"`
+func (s *Store) UpdateReporterMetadataEncrypted(ctx context.Context, reporter string, encryptedMetadata []byte) error {
+	query := `UPDATE reporters SET encrypted_metadata = $1 WHERE address = $2`
+	_, err := s.pool.Exec(ctx, query, encryptedMetadata, reporter)
+	if err != nil {
+		return fmt.Errorf("update encrypted reporter metadata: %w", err)
+	}
+	return nil
 }
 
-func (s *Store) GetAssetReporters(ctx context.Context, sac string) ([]Reporter, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT reporter, tier, MAX(posted_at) as last_post_at
-		FROM reports
-		WHERE sac = $1
-		GROUP BY reporter, tier
-		ORDER BY tier DESC, last_post_at DESC
-	`, sac)
+func (s *Store) GetReporterEncryptedMetadata(ctx context.Context, reporter string) ([]byte, error) {
+	query := `SELECT encrypted_metadata FROM reporters WHERE address = $1`
+	var encrypted []byte
+	err := s.pool.QueryRow(ctx, query, reporter).Scan(&encrypted)
 	if err != nil {
-		return nil, fmt.Errorf("get asset reporters: %w", err)
+		return nil, fmt.Errorf("get encrypted reporter metadata: %w", err)
 	}
-	defer rows.Close()
-
-	var out []Reporter
-	for rows.Next() {
-		var r Reporter
-		if err := rows.Scan(&r.Reporter, &r.Tier, &r.LastPostAt); err != nil {
-			return nil, fmt.Errorf("scan reporter: %w", err)
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
+	return encrypted, nil
 }

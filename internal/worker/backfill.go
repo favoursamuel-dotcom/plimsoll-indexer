@@ -2,10 +2,6 @@ package worker
 
 import (
 	"context"
-	"fmt"
-	"log/slog"
-
-	protocol "github.com/stellar/go-stellar-sdk/protocols/rpc"
 	"errors"
 	"fmt"
 	"io"
@@ -21,112 +17,15 @@ import (
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 )
 
-// Backfiller retrieves raw contract events across a ledger range and parses
-// events matching a target event type into storage idempotently.
-type Backfiller struct {
-	RPC         eventSource
-	Store       eventStore
-	ContractIDs []string
-	EventType   string
-	StartLedger uint32
-	EndLedger   uint32
-	Log         *slog.Logger
-}
-
-// Run executes the backfill pass across the specified ledger range.
-func (b *Backfiller) Run(ctx context.Context) error {
-	b.Log.Info("starting backfill pass",
-		"event_type", b.EventType,
-		"start_ledger", b.StartLedger,
-		"end_ledger", b.EndLedger,
-	)
-
-	cursor := ""
-	currentLedger := b.StartLedger
-	totalIngested := 0
-
-	for {
-		req := protocol.GetEventsRequest{
-			Filters: []protocol.EventFilter{{
-				EventType:   protocol.EventTypeSet{protocol.EventTypeContract: nil},
-				ContractIDs: b.ContractIDs,
-			}},
-			Pagination: &protocol.PaginationOptions{Limit: pageLimit},
-		}
-
-		if cursor != "" {
-			c, err := protocol.ParseCursor(cursor)
-			if err != nil {
-				return fmt.Errorf("parse cursor %q: %w", cursor, err)
-			}
-			req.Pagination.Cursor = &c
-		} else {
-			req.StartLedger = currentLedger
-		}
-
-		resp, err := b.RPC.GetEvents(ctx, req)
-		if err != nil {
-			return fmt.Errorf("getEvents for backfill: %w", err)
-		}
-
-		filteredEvents := make([]protocol.EventInfo, 0, len(resp.Events))
-		reachedEnd := false
-
-		for _, e := range resp.Events {
-			if b.EndLedger > 0 && uint32(e.Ledger) > b.EndLedger {
-				reachedEnd = true
-				break
-			}
-			// When event type is specified, filter matching raw topics or all known events
-			filteredEvents = append(filteredEvents, e)
-		}
-
-		decoded, err := decodePage(filteredEvents)
-		if err != nil {
-			return err
-		}
-
-		// Apply decoded events idempotently without advancing the main continuous ingest cursor
-		backfillCursor := fmt.Sprintf("backfill-%s", b.EventType)
-		if err := b.Store.ApplyEvents(ctx, backfillCursor, resp.Cursor, resp.LatestLedger, decoded); err != nil {
-			return fmt.Errorf("apply backfill events: %w", err)
-		}
-
-		totalIngested += len(decoded)
-		b.Log.Info("backfill progress",
-			"events_in_page", len(decoded),
-			"total_ingested", totalIngested,
-			"page_latest_ledger", resp.LatestLedger,
-		)
-
-		if reachedEnd || len(resp.Events) < pageLimit {
-			break
-		}
-		cursor = resp.Cursor
-	}
-
-	b.Log.Info("backfill finished", "total_events", totalIngested)
-	return nil
-}
-const backfillCursorName = "plimsoll-backfill"
-
-type ledgerBackend interface {
-	PrepareRange(context.Context, ledgerbackend.Range) error
-	GetLedger(context.Context, uint32) (xdr.LedgerCloseMeta, error)
-	Close() error
-}
-
-type backfillStore interface {
-	ApplyEvents(ctx context.Context, name, cursor string, ledger uint32, events []any) error
-}
-
 // Backfiller extracts Plimsoll events from Stellar history archives.
 type Backfiller struct {
 	Backend           ledgerBackend
 	Store             backfillStore
 	ContractIDs       []string
 	NetworkPassphrase string
-	Log               *slog.Logger
+	// Events selects the event types decoded into typed rows.
+	Events soroban.EventFilter
+	Log    *slog.Logger
 }
 
 // Run ingests every ledger in the inclusive range. Event IDs match RPC cursors,
@@ -154,11 +53,11 @@ func (b *Backfiller) Run(ctx context.Context, from, to uint32) (runErr error) {
 		if err != nil {
 			return fmt.Errorf("read ledger %d: %w", ledger, err)
 		}
-		events, err := decodeLedger(lcm, b.NetworkPassphrase, b.ContractIDs)
+		raw, events, err := decodeLedger(lcm, b.NetworkPassphrase, b.ContractIDs, b.Events)
 		if err != nil {
 			return fmt.Errorf("decode ledger %d: %w", ledger, err)
 		}
-		if err := b.Store.ApplyEvents(ctx, backfillCursorName, afterLedgerCursor(ledger), ledger, events); err != nil {
+		if err := b.Store.ApplyEvents(ctx, backfillCursorName, afterLedgerCursor(ledger), ledger, raw, events); err != nil {
 			return fmt.Errorf("apply ledger %d: %w", ledger, err)
 		}
 		eventCount += uint64(len(events))
@@ -175,6 +74,18 @@ func (b *Backfiller) Run(ctx context.Context, from, to uint32) (runErr error) {
 	return nil
 }
 
+const backfillCursorName = "plimsoll-backfill"
+
+type ledgerBackend interface {
+	PrepareRange(context.Context, ledgerbackend.Range) error
+	GetLedger(context.Context, uint32) (xdr.LedgerCloseMeta, error)
+	Close() error
+}
+
+type backfillStore interface {
+	ApplyEvents(ctx context.Context, name, cursor string, ledger uint32, raw []soroban.RawEvent, events []any) error
+}
+
 func afterLedgerCursor(ledger uint32) string {
 	return (protocol.Cursor{
 		Ledger: ledger,
@@ -184,10 +95,10 @@ func afterLedgerCursor(ledger uint32) string {
 	}).String()
 }
 
-func decodeLedger(lcm xdr.LedgerCloseMeta, passphrase string, contractIDs []string) ([]any, error) {
+func decodeLedger(lcm xdr.LedgerCloseMeta, passphrase string, contractIDs []string, filter soroban.EventFilter) ([]soroban.RawEvent, []any, error) {
 	reader, err := ingest.NewLedgerTransactionReaderFromLedgerCloseMeta(passphrase, lcm)
 	if err != nil {
-		return nil, fmt.Errorf("create transaction reader: %w", err)
+		return nil, nil, fmt.Errorf("create transaction reader: %w", err)
 	}
 	defer func() { _ = reader.Close() }()
 
@@ -197,6 +108,7 @@ func decodeLedger(lcm xdr.LedgerCloseMeta, passphrase string, contractIDs []stri
 	}
 	ledger := lcm.LedgerSequence()
 	closedAt := time.Unix(int64(lcm.LedgerHeaderHistoryEntry().Header.ScpValue.CloseTime), 0).UTC()
+	var raw []soroban.RawEvent
 	var decoded []any
 	for {
 		tx, err := reader.Read()
@@ -204,24 +116,26 @@ func decodeLedger(lcm xdr.LedgerCloseMeta, passphrase string, contractIDs []stri
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("read transaction: %w", err)
+			return nil, nil, fmt.Errorf("read transaction: %w", err)
 		}
 		txEvents, err := tx.GetTransactionEvents()
 		if err != nil {
-			return nil, fmt.Errorf("read transaction events: %w", err)
+			return nil, nil, fmt.Errorf("read transaction events: %w", err)
 		}
 		for opIndex, operationEvents := range txEvents.OperationEvents {
 			for eventIndex, event := range operationEvents {
 				info, ok, err := archiveEventInfo(event, ledger, uint32(tx.Index), uint32(opIndex), uint32(eventIndex), closedAt, tx.Hash[:], wanted)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				if !ok {
 					continue
 				}
-				decodedEvent, err := soroban.Decode(info)
+				raw = append(raw, soroban.NewRawEvent(info))
+				decodedEvent, err := filter.Decode(info)
 				if err != nil {
-					return nil, err
+					decoded = append(decoded, soroban.NewFailedEvent(info, err))
+					continue
 				}
 				if decodedEvent != nil {
 					decoded = append(decoded, decodedEvent)
@@ -229,7 +143,7 @@ func decodeLedger(lcm xdr.LedgerCloseMeta, passphrase string, contractIDs []stri
 			}
 		}
 	}
-	return decoded, nil
+	return raw, decoded, nil
 }
 
 func archiveEventInfo(

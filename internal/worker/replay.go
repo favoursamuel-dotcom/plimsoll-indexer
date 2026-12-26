@@ -32,7 +32,11 @@ type Replayer struct {
 	RPC         eventSource
 	Store       replayStore
 	ContractIDs []string
-	Log         *slog.Logger
+	// Events selects the event types to apply.
+	Events soroban.EventFilter
+	// BatchSize is the maximum number of events requested per RPC page.
+	BatchSize int
+	Log       *slog.Logger
 }
 
 // Run re-ingests [from, to] once and returns what it processed. In a dry run it
@@ -62,7 +66,7 @@ func (r *Replayer) Run(ctx context.Context, from, to uint32, dryRun bool) (store
 				EventType:   protocol.EventTypeSet{protocol.EventTypeContract: nil},
 				ContractIDs: r.ContractIDs,
 			}},
-			Pagination: &protocol.PaginationOptions{Limit: pageLimit},
+			Pagination: &protocol.PaginationOptions{Limit: uint(batchSizeOrDefault(r.BatchSize))},
 		}
 		if cursor == "" {
 			req.StartLedger = from
@@ -96,9 +100,10 @@ func (r *Replayer) Run(ctx context.Context, from, to uint32, dryRun bool) (store
 				pastEnd = true
 				continue
 			}
-			ev, err := soroban.Decode(e)
+			ev, err := r.Events.Decode(e)
 			if err != nil {
-				return total, err
+				page = append(page, soroban.NewFailedEvent(e, err))
+				continue
 			}
 			if ev != nil {
 				page = append(page, ev)
@@ -112,7 +117,7 @@ func (r *Replayer) Run(ctx context.Context, from, to uint32, dryRun bool) (store
 				r.Log.Info("replay would upsert",
 					"events", pageSummary.Total(), "assets", pageSummary.Assets,
 					"supply", pageSummary.Supplies, "reports", pageSummary.Reports,
-					"reporters", pageSummary.Reporters, "revoked_reporters", pageSummary.Revoked,
+					"reporters", pageSummary.Reporters, "revoked_reporters", pageSummary.Revoked, "stakes", pageSummary.Stakes,
 					"scanned_to", min(scanned, uint64(to)))
 			} else {
 				applied, err := r.Store.ApplyReplayEvents(ctx, page)
@@ -132,7 +137,7 @@ func (r *Replayer) Run(ctx context.Context, from, to uint32, dryRun bool) (store
 		}
 
 		next := resp.Cursor
-		if pastEnd || len(resp.Events) < pageLimit || next == "" || next == cursor {
+		if pastEnd || len(resp.Events) < batchSizeOrDefault(r.BatchSize) || next == "" || next == cursor {
 			break
 		}
 		cursor = next
@@ -140,6 +145,6 @@ func (r *Replayer) Run(ctx context.Context, from, to uint32, dryRun bool) (store
 
 	r.Log.Info("replay complete", "from", from, "to", to, "dry_run", dryRun,
 		"events", total.Total(), "assets", total.Assets, "supply", total.Supplies,
-		"reports", total.Reports, "reporters", total.Reporters, "revoked_reporters", total.Revoked)
+		"reports", total.Reports, "reporters", total.Reporters, "revoked_reporters", total.Revoked, "stakes", total.Stakes)
 	return total, nil
 }

@@ -9,14 +9,17 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+
+	"github.com/stellar/go-stellar-sdk/keypair"
+	"github.com/stellar/go-stellar-sdk/strkey"
 
 	"github.com/plimsoll-protocol/plimsoll-indexer/internal/secrets"
-	"unicode"
-	"github.com/stellar/go-stellar-sdk/strkey"
-	"github.com/stellar/go-stellar-sdk/keypair"
+	"github.com/plimsoll-protocol/plimsoll-indexer/internal/soroban"
 )
 
 const (
@@ -50,48 +53,91 @@ var Presets = map[string]Preset{
 }
 
 type Config struct {
+	// Profile is the CONFIG_PROFILE in effect, empty when none is selected.
+	Profile string
 	// Network is the preset name the defaults below came from.
-	Network     string
-	DatabaseURL string
-	Port        string
-	RPCURL      string
-	RPCURLs     []string
-	HorizonURL  string
-	// RPCURLs is every Soroban RPC endpoint the indexer compares: RPCURL
-	// followed by any STELLAR_RPC_URLS entries. More than one lets the drift
-	// monitor see an endpoint fall behind the others.
-	RPCURLs    []string
-	HorizonURL string
+	Network                string
+	Networks               []string
+	DatabaseURL            string
+	DatabaseReadReplicaURL string
+	// DatabasePassword overrides the password in DatabaseURL. ResolveSecrets
+	// fills it from the backend secret named by DatabasePasswordName.
+	DatabasePassword     string
+	DatabasePasswordName string
+	// DatabaseReadReplicaPassword overrides the replica URL password when a
+	// separate replica password secret is configured.
+	DatabaseReadReplicaPassword     string
+	DatabaseReadReplicaPasswordName string
+	// DatabasePoolMaxConns is the maximum number of connections in the pool.
+	// Zero keeps the pgx default, max(4, NumCPU).
+	DatabasePoolMaxConns int32
+	// DatabasePoolMaxConnIdleTime is how long a connection may sit idle before
+	// the pool closes it. Zero keeps the pgxpool default (30m).
+	DatabasePoolMaxConnIdleTime time.Duration
+	// DatabaseConnectRetries is how many times the service tries to connect to
+	// Postgres at startup before giving up. The wait doubles between tries.
+	DatabaseConnectRetries int
+	// DatabaseRetryBaseDelay is the wait before the second connection attempt.
+	DatabaseRetryBaseDelay time.Duration
+	// DatabaseRetryMaxDelay caps the exponential wait between attempts.
+	DatabaseRetryMaxDelay time.Duration
+	// DatabaseAutoMigrate applies pending schema migrations when the service
+	// starts. Disable it when migrations are applied by a separate step.
+	DatabaseAutoMigrate bool
+	// APIKeyAuthEnabled protects the premium endpoints with an X-Api-Key header.
+	APIKeyAuthEnabled bool
+	Port              string
+	// GRPCPort is the port the gRPC read API listens on. "0" disables it.
+	GRPCPort string
+	// RPCURL is the primary Soroban RPC endpoint, RPCURLs[0].
+	RPCURL string
+	// RPCURLs is every Soroban RPC endpoint the indexer uses: the primary one
+	// followed by the others, without duplicates. Ingestion fails over along
+	// this list, and the drift monitor compares the endpoints with each other.
+	RPCURLs []string
+	// MaxRPCDriftLedgers is how far the RPC endpoints may differ before the
+	// drift monitor logs a warning.
+	MaxRPCDriftLedgers uint32
+	// RPCFailoverCooldown is how long a failed RPC endpoint is skipped before
+	// failover tries it again. Zero disables the cooldown.
+	RPCFailoverCooldown time.Duration
+	// MaxRequestBodyBytes caps the size of an API request body. Requests
+	// larger than this answer 413. Zero disables the limit.
+	MaxRequestBodyBytes int64
+	// QueryCacheTTL is the default in-memory cache lifetime for GET API
+	// responses. Zero disables the default; per-endpoint TTLs still apply.
+	QueryCacheTTL time.Duration
+	// QueryCacheTTLs maps an API route pattern (such as /v1/stats) to its
+	// cache lifetime. A zero value disables caching for that route.
+	QueryCacheTTLs map[string]time.Duration
+	// HTTP API rate limiting. PerIP and PerKey are requests allowed per
+	// Window; zero disables that bucket. Enabled defaults to true.
+	RateLimitEnabled bool
+	RateLimitPerIP   int
+	RateLimitPerKey  int
+	RateLimitWindow  time.Duration
+	HorizonURL       string
 	// HorizonCheckURL is a second, independent Horizon the poster compares the
 	// supply against before signing it on chain. One Horizon is one point of
 	// trust for the only figure this indexer asserts itself. Empty disables the
 	// comparison.
-	HorizonCheckURL      string
-	NetworkPassphrase    string
-	CoverageLedgerID     string
-	ReporterRegistryID   string
-	StartLedger          uint32
-	IngestWorkers        int
-	PosterSecret         string
-	WebhookAdminToken    string
-	WebhookAPIKeys       []string
-	WebhookEncryptionKey string
-	SlackWebhookURL      string
-	DiscordWebhookURL    string
-	WebhookSigningSecret string
-	// SlackWebhookURL and DiscordWebhookURL receive coverage drop alerts.
-	SlackWebhookURL   string
-	DiscordWebhookURL string
-	WebhookInterval   time.Duration
-	IngestInterval    time.Duration
-	PostInterval      time.Duration
 	HorizonCheckURL    string
 	NetworkPassphrase  string
 	CoverageLedgerID   string
 	ReporterRegistryID string
 	StartLedger        uint32
 	IngestWorkers      int
-	PosterSecret       string
+	// IngestBatchSize is the maximum number of events requested per getEvents
+	// page. Lower values reduce memory and transaction time per page; higher
+	// values increase ingestion throughput.
+	IngestBatchSize int
+	// SecretsProvider selects where named credentials are read from: env, ssm
+	// or gcp.
+	SecretsProvider string
+	PosterSecret    string
+	// PosterSecretName is the backend key holding the poster secret. Empty
+	// keeps the value from the environment.
+	PosterSecretName string
 	// WebhookAdminToken protects webhook administration. It is shared by
 	// issuer TOML change subscriptions and coverage alerts.
 	WebhookAdminToken string
@@ -103,30 +149,54 @@ type Config struct {
 	WebhookEncryptionKey string
 	WebhookSigningSecret string
 	WebhookInterval      time.Duration
-	SlackWebhookURL      string
-	DiscordWebhookURL    string
-	IngestInterval       time.Duration
-	PostInterval         time.Duration
+	// SlackWebhookURL and DiscordWebhookURL receive coverage drop alerts.
+	SlackWebhookURL    string
+	DiscordWebhookURL  string
+	CoverageGapLedgers uint32
+	IngestInterval     time.Duration
+	PostInterval       time.Duration
 	// ReconcileInterval is how often contract state is read back to repair
 	// what event ingestion missed. Each pass is a handful of simulations per
 	// asset, so it can be infrequent.
 	ReconcileInterval time.Duration
-	RepostAfter       time.Duration
-	TomlInterval      time.Duration
-	CORSOrigins       []string
-	LogLevel          string
+	// VacuumInterval and AnalyzeInterval are how often the worker runs a
+	// database VACUUM and ANALYZE. Zero turns each pass off.
+	VacuumInterval  time.Duration
+	AnalyzeInterval time.Duration
+	RepostAfter     time.Duration
+	TomlInterval    time.Duration
+	CORSOrigins     []string
+	LogLevel        string
+	LogLevelAPI     string
+	LogLevelWorker  string
+	LogLevelIngest  string
 	// Environment is "production" or "development". Production turns off
 	// GraphQL introspection, which otherwise exposes the whole schema.
 	Environment string
 	// RetentionDays is how long snapshots, reports and breakdowns are kept.
 	// Zero keeps them forever.
-	RetentionDays int
+	RetentionDays        int
+	ArchiveRetentionDays int
+	MultiNetwork         bool
+	TestnetRPCURL        string
+	TestnetPassphrase    string
+	TestnetCoverageID    string
+	TestnetRegistryID    string
+	MainnetRPCURL        string
+	MainnetPassphrase    string
+	MainnetCoverageID    string
+	MainnetRegistryID    string
+	// LogRotationMaxMB is the maximum size in megabytes before log rotation occurs.
+	LogRotationMaxMB int
+	// LogRotationMaxBackups is the maximum number of old log files to retain.
+	LogRotationMaxBackups int
+	// LogRotationMaxAge is the maximum number of days to retain old log files.
+	LogRotationMaxAge int
+	// LogRotationCompress determines if rotated log files should be compressed.
+	LogRotationCompress bool
 	// GraphQLEnabled mounts /graphql. It is off by default.
 	GraphQLEnabled bool
-	MetricsEnabled    bool
-	LogLevelAPI       string
-	LogLevelWorker    string
-	LogLevelIngest    string
+	MetricsEnabled bool
 	// KeepAwakeURL is requested every KeepAwakeInterval so a host that sleeps
 	// idle services (Render's free tier) keeps this one, and its poster, up.
 	KeepAwakeURL      string
@@ -138,6 +208,24 @@ type Config struct {
 	// registration reaches /v1/reporters within about one ledger (roughly 5s)
 	// instead of waiting for the next reconcile pass.
 	ReporterInterval time.Duration
+
+	// ReorgMaxDepth is how many ledgers ingestion may roll back on its own when
+	// RPC serves a different chain than the one indexed. Zero turns the check
+	// off.
+	ReorgMaxDepth uint32
+	// ReorgCheckInterval is how often the chain is checked while no events
+	// arrive.
+	ReorgCheckInterval time.Duration
+
+	// RedisURL enables the optional Redis cache for hot coverage reads. Empty
+	// keeps the cache off. RedisCacheTTL bounds how long an entry lives before
+	// it is read from Postgres again; writes also invalidate it.
+	RedisURL      string
+	RedisCacheTTL time.Duration
+
+	// EventFilter selects the event types ingestion indexes. Its zero value is
+	// all of them.
+	EventFilter soroban.EventFilter
 
 	// HTTPKeepAlive is how long an idle connection to Horizon or Soroban RPC
 	// is kept open for reuse. Both are called several times a tick, so
@@ -163,16 +251,72 @@ type Config struct {
 	// ReporterStaleThreshold is how old a reporter's latest report may be
 	// before ingestion logs a warning. Zero disables the check.
 	ReporterStaleThreshold time.Duration
+
+	// Reporter score decay (#267). A reporter's score stays full until
+	// ReporterScoreGrace has passed since their last report, then drops by
+	// ReporterScoreDecayPerDay for each full day dark.
+	ReporterScoreInterval    time.Duration
+	ReporterScoreGrace       time.Duration
+	ReporterScoreDecayPerDay int64
+
+	// Event dead-letter retry policy (#306).
+	EventDLQInterval    time.Duration
+	EventDLQMaxAttempts int
+	EventDLQRetryBase   time.Duration
+
+	// Database query timeouts, selected by query type. The read and write
+	// timeouts apply to all normal queries based on their SQL statement;
+	// migrations and connection pings have their own limits.
+	DBQueryTimeout     time.Duration
+	DBReadTimeout      time.Duration
+	DBWriteTimeout     time.Duration
+	DBMigrationTimeout time.Duration
+	DBPingTimeout      time.Duration
+
+	// PosterMaxBatch is how many asset snapshots one supply post may carry
+	// through the coverage ledger's post_supply_many (#275). 0 or 1 posts
+	// each asset in its own transaction, which is the default and the only
+	// behaviour a ledger without that entry point supports. A refused batch
+	// falls back to individual posts, so raising this cannot lose a snapshot.
+	PosterMaxBatch int64
+
+	// Backup is where and how often the database is backed up.
+	Backup Backup
+	// Pushgateway is where the one-off subcommands push their metrics.
+	Pushgateway Pushgateway
 }
 
-// Load reads the environment. Missing required values are reported together.
-// A local .env.local overlay is applied first when present, unless
-// GO_ENV=production.
-func Load() (Config, error) {
-	var errs []error
-	if err := loadEnvLocal(); err != nil {
-		errs = append(errs, err)
-	}
+// Backup configures database backups to S3-compatible storage.
+type Backup struct {
+	// Bucket is where backups are stored. Empty disables them.
+	Bucket string
+	// Endpoint is the URL of a service other than AWS S3, such as MinIO,
+	// Cloudflare R2 or Backblaze B2. Empty means AWS.
+	Endpoint string
+	Region   string
+	// Prefix goes in front of every object name, so a bucket can be shared.
+	Prefix string
+	// PathStyle puts the bucket in the URL's path instead of its host name.
+	PathStyle bool
+	// AccessKeyID and SecretAccessKey are the credentials. Both empty leaves
+	// them to the AWS SDK: environment, shared config or instance role.
+	AccessKeyID     string
+	SecretAccessKey string
+	Interval        time.Duration
+	// Keep is how many backups are kept. Zero keeps all of them.
+	Keep int
+}
+
+// Enabled reports whether backups are configured.
+func (b Backup) Enabled() bool { return b.Bucket != "" }
+
+// Pushgateway is a Prometheus Pushgateway. An empty URL disables pushing.
+type Pushgateway struct {
+	URL      string
+	Username string
+	Password string
+}
+
 // Field is one environment variable's entry in a Report.
 type Field struct {
 	Name     string
@@ -284,162 +428,99 @@ func Load() (Config, error) {
 }
 
 // Validate reads the environment and checks every variable the indexer reads.
-// It performs no I/O, so callers can inspect and print the Report before
-// touching the database or network. The returned Config holds every value that
-// could be parsed, even when the report contains errors.
+// Apart from the local .env.local overlay (skipped when GO_ENV=production or
+// CONFIG_PROFILE=prod) and
+// SUPPLY_POSTER_SECRET_FILE it performs no I/O, so callers can inspect and
+// print the Report before touching the database or network. The returned Config
+// holds every value that could be parsed, even when the report contains errors.
 func Validate() (Config, Report) {
 	var rep Report
+	if err := loadEnvLocal(); err != nil {
+		rep.fail(rep.add(envLocalPath, "KEY=VALUE file", "", false, false), err)
+	}
 
-	network := strings.ToLower(envOr("NETWORK", "testnet"))
-	preset, knownNetwork := Presets[network]
+	profile, profileErr := currentProfile()
+	profileField := rep.add("CONFIG_PROFILE", "enum: dev | staging | prod", os.Getenv("CONFIG_PROFILE"), false, false)
+	if profileErr != nil {
+		rep.fail(profileField, profileErr)
+	}
+
+	rawNetwork := envOr("NETWORK", "testnet")
+	var networks []string
+	for _, n := range strings.Split(rawNetwork, ",") {
+		n = strings.TrimSpace(strings.ToLower(n))
+		if n != "" {
+			networks = append(networks, n)
+		}
+	}
+	if len(networks) == 0 {
+		networks = []string{"testnet"}
+	}
+	primaryNetwork := networks[0]
+	preset, knownNetwork := Presets[primaryNetwork]
 	if !knownNetwork {
 		preset = Presets["testnet"]
 	}
-
-	posterSecret, err := loadPosterSecret()
-	if err != nil {
-		errs = append(errs, err)
-	var rpcURLs []string
-	if raw := envOr("RPC_URLS", os.Getenv("STELLAR_RPC_URLS")); raw != "" {
-		for _, u := range strings.Split(raw, ",") {
-			if u = strings.TrimSpace(u); u != "" {
-				rpcURLs = append(rpcURLs, u)
-			}
-		}
-	}
-	if len(rpcURLs) == 0 {
-		single := envOr("STELLAR_RPC_URL", envOr("RPC_URL", preset.RPCURL))
-		if single != "" {
-			rpcURLs = []string{single}
-		}
-	}
-
-	primaryRPC := ""
-	if len(rpcURLs) > 0 {
-		primaryRPC = rpcURLs[0]
-	}
-
+	posterSecret, posterSecretErr := loadPosterSecret()
 	levels := LoadLogLevels()
+
 	c := Config{
-		Network:            network,
-		DatabaseURL:        os.Getenv("DATABASE_URL"),
-		Port:               envOr("PORT", "8080"),
-		RPCURL:             envOr("STELLAR_RPC_URL", preset.RPCURL),
-		HorizonURL:         strings.TrimRight(envOr("HORIZON_URL", preset.HorizonURL), "/"),
-		HorizonCheckURL:    strings.TrimRight(os.Getenv("HORIZON_CHECK_URL"), "/"),
-		NetworkPassphrase:  envOr("STELLAR_NETWORK_PASSPHRASE", preset.Passphrase),
-		CoverageLedgerID:   os.Getenv("COVERAGE_LEDGER_ID"),
-		ReporterRegistryID: os.Getenv("REPORTER_REGISTRY_ID"),
-		PosterSecret:       os.Getenv("SUPPLY_POSTER_SECRET"),
-		LogLevel:           envOr("LOG_LEVEL", "info"),
-		Environment:        strings.ToLower(envOr("ENVIRONMENT", envOr("APP_ENV", "development"))),
-		KeepAwakeURL:       keepAwakeURL(os.Getenv("KEEP_AWAKE_URL"), os.Getenv("RENDER_EXTERNAL_URL")),
-		Network:              network,
-		DatabaseURL:          os.Getenv("DATABASE_URL"),
-		Port:                 envOr("PORT", "8080"),
-		RPCURL:               primaryRPC,
-		RPCURLs:              rpcURLs,
-		HorizonURL:           strings.TrimRight(envOr("HORIZON_URL", preset.HorizonURL), "/"),
-		HorizonCheckURL:      strings.TrimRight(os.Getenv("HORIZON_CHECK_URL"), "/"),
-		NetworkPassphrase:    envOr("STELLAR_NETWORK_PASSPHRASE", preset.Passphrase),
-		CoverageLedgerID:     os.Getenv("COVERAGE_LEDGER_ID"),
-		ReporterRegistryID:   os.Getenv("REPORTER_REGISTRY_ID"),
-		SecretsProvider:      strings.ToLower(strings.TrimSpace(envOr("SECRETS_PROVIDER", secrets.Env))),
-		PosterSecretName:     strings.TrimSpace(os.Getenv("SUPPLY_POSTER_SECRET_NAME")),
-		DatabasePasswordName: strings.TrimSpace(os.Getenv("DATABASE_PASSWORD_SECRET_NAME")),
-		PosterSecret:         os.Getenv("SUPPLY_POSTER_SECRET"),
-		WebhookAdminToken:    os.Getenv("WEBHOOK_ADMIN_TOKEN"),
-		WebhookEncryptionKey: os.Getenv("WEBHOOK_ENCRYPTION_KEY"),
-		SlackWebhookURL:      os.Getenv("SLACK_WEBHOOK_URL"),
-		DiscordWebhookURL:    os.Getenv("DISCORD_WEBHOOK_URL"),
-		WebhookSigningSecret: os.Getenv("WEBHOOK_SIGNING_SECRET"),
-		LogLevel:             envOr("LOG_LEVEL", "info"),
-		IngestWorkers:        2,
-		MetricsEnabled:       false,
-		LogLevel:             levels.Default,
-		LogLevelAPI:          levels.API,
-		LogLevelWorker:       levels.Worker,
-		LogLevelIngest:       levels.Ingest,
-		LogLevel:             strings.ToLower(envOr("LOG_LEVEL", "info")),
-		KeepAwakeURL:         keepAwakeURL(os.Getenv("KEEP_AWAKE_URL"), os.Getenv("RENDER_EXTERNAL_URL")),
-		DecimalCheckEnabled:  true,
-	}
-	if v := os.Getenv("DECIMAL_CHECK_ENABLED"); v != "" {
-		enabled, err := strconv.ParseBool(v)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("DECIMAL_CHECK_ENABLED: %w", err))
-		} else {
-			c.DecimalCheckEnabled = enabled
-		}
-	}
-	if c.RPCURL != "" {
-		c.RPCURLs = []string{c.RPCURL}
-	}
-	for _, url := range strings.Split(os.Getenv("STELLAR_RPC_URLS"), ",") {
-		url = strings.TrimSpace(url)
-		if url == "" {
-			continue
-		}
-		if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
-			errs = append(errs, fmt.Errorf("STELLAR_RPC_URLS: %q is not an http(s) URL", url))
-			continue
-		}
-		duplicate := false
-		for _, known := range c.RPCURLs {
-			if known == url {
-				duplicate = true
-				break
-			}
-		}
-		if !duplicate {
-			c.RPCURLs = append(c.RPCURLs, url)
-		}
-	}
-	if rawKeys := os.Getenv("WEBHOOK_API_KEYS"); rawKeys != "" {
-		keys, err := parseWebhookAPIKeys(rawKeys, c.WebhookAdminToken)
-		if err != nil {
-			errs = append(errs, err)
-		} else {
-			c.WebhookAPIKeys = keys
-		}
-	}
-	if value := os.Getenv("METRICS_ENABLED"); value != "" {
-		enabled, err := strconv.ParseBool(value)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("METRICS_ENABLED: %w", err))
-		} else {
-			c.MetricsEnabled = enabled
-		}
+		Profile:                         profile.Name,
+		Network:                         primaryNetwork,
+		Networks:                        networks,
+		DatabaseURL:                     os.Getenv("DATABASE_URL"),
+		DatabaseReadReplicaURL:          os.Getenv("DATABASE_READ_REPLICA_URL"),
+		DatabasePasswordName:            strings.TrimSpace(os.Getenv("DATABASE_PASSWORD_SECRET_NAME")),
+		DatabaseReadReplicaPasswordName: strings.TrimSpace(os.Getenv("DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME")),
+		Port:                            envOr("PORT", "8080"),
+		GRPCPort:                        envOr("GRPC_PORT", "50051"),
+		HorizonURL:                      strings.TrimRight(envOr("HORIZON_URL", preset.HorizonURL), "/"),
+		HorizonCheckURL:                 strings.TrimRight(os.Getenv("HORIZON_CHECK_URL"), "/"),
+		NetworkPassphrase:               envOr("STELLAR_NETWORK_PASSPHRASE", preset.Passphrase),
+		CoverageLedgerID:                os.Getenv("COVERAGE_LEDGER_ID"),
+		ReporterRegistryID:              os.Getenv("REPORTER_REGISTRY_ID"),
+		SecretsProvider:                 strings.ToLower(strings.TrimSpace(envOr("SECRETS_PROVIDER", secrets.Env))),
+		PosterSecret:                    posterSecret,
+		PosterSecretName:                strings.TrimSpace(os.Getenv("SUPPLY_POSTER_SECRET_NAME")),
+		WebhookAdminToken:               os.Getenv("WEBHOOK_ADMIN_TOKEN"),
+		WebhookEncryptionKey:            os.Getenv("WEBHOOK_ENCRYPTION_KEY"),
+		WebhookSigningSecret:            os.Getenv("WEBHOOK_SIGNING_SECRET"),
+		SlackWebhookURL:                 os.Getenv("SLACK_WEBHOOK_URL"),
+		DiscordWebhookURL:               os.Getenv("DISCORD_WEBHOOK_URL"),
+		LogLevel:                        strings.ToLower(levels.Default),
+		LogLevelAPI:                     levels.API,
+		LogLevelWorker:                  levels.Worker,
+		LogLevelIngest:                  levels.Ingest,
+		Environment:                     strings.ToLower(envOr("ENVIRONMENT", envOr("APP_ENV", profile.envOr("ENVIRONMENT", "development")))),
+		KeepAwakeURL:                    keepAwakeURL(os.Getenv("KEEP_AWAKE_URL"), os.Getenv("RENDER_EXTERNAL_URL")),
+		RedisURL:                        strings.TrimSpace(os.Getenv("REDIS_URL")),
 	}
 
-	switch c.SecretsProvider {
-	case secrets.Env, secrets.SSM, secrets.GCP:
-	default:
-		errs = append(errs, fmt.Errorf("SECRETS_PROVIDER %q is not one of env, ssm, gcp", c.SecretsProvider))
-		Network:            network,
-		DatabaseURL:        os.Getenv("DATABASE_URL"),
-		Port:               envOr("PORT", "8080"),
-		RPCURL:             envOr("STELLAR_RPC_URL", preset.RPCURL),
-		HorizonURL:         strings.TrimRight(envOr("HORIZON_URL", preset.HorizonURL), "/"),
-		HorizonCheckURL:    strings.TrimRight(os.Getenv("HORIZON_CHECK_URL"), "/"),
-		NetworkPassphrase:  envOr("STELLAR_NETWORK_PASSPHRASE", preset.Passphrase),
-		CoverageLedgerID:   os.Getenv("COVERAGE_LEDGER_ID"),
-		ReporterRegistryID: os.Getenv("REPORTER_REGISTRY_ID"),
-		PosterSecret:       posterSecret,
-		LogLevel:           envOr("LOG_LEVEL", "info"),
-		KeepAwakeURL:       keepAwakeURL(os.Getenv("KEEP_AWAKE_URL"), os.Getenv("RENDER_EXTERNAL_URL")),
+	var i int
+	useI := func(idx int) { i = idx }
+	useI(rep.add("NETWORK", "comma-separated enum: testnet | mainnet | standalone", rawNetwork, false, false))
+	for _, n := range c.Networks {
+		if _, ok := Presets[n]; !ok {
+			rep.fail(i, fmt.Errorf("NETWORK %q is not one of testnet, mainnet, standalone", n))
+		}
 	}
-
-	if len(c.RPCURLs) == 0 || c.RPCURL == "" {
-		errs = append(errs, fmt.Errorf("STELLAR_RPC_URL is required for NETWORK=%s", network))
-	i := rep.add("NETWORK", "enum: testnet | mainnet | standalone", c.Network, false, false)
-	if !knownNetwork {
-		rep.fail(i, fmt.Errorf("NETWORK %q is not one of testnet, mainnet, standalone", c.Network))
+	for _, err := range profile.checkStrict(c) {
+		rep.fail(profileField, err)
 	}
 
 	i = rep.add("DATABASE_URL", "Postgres URL", c.DatabaseURL, true, true)
 	if c.DatabaseURL == "" {
 		rep.fail(i, errors.New("DATABASE_URL is required"))
+	}
+	i = rep.add("DATABASE_READ_REPLICA_URL", "optional Postgres URL; empty keeps API reads on primary", c.DatabaseReadReplicaURL, false, true)
+	if c.DatabaseReadReplicaURL != "" {
+		if err := validatePostgresURL(c.DatabaseReadReplicaURL); err != nil {
+			rep.fail(i, fmt.Errorf("DATABASE_READ_REPLICA_URL: %w", err))
+		}
+	}
+	i = rep.add("DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME", "string; defaults to DATABASE_PASSWORD_SECRET_NAME", c.DatabaseReadReplicaPasswordName, false, false)
+	if c.DatabaseReadReplicaPasswordName != "" && c.DatabaseReadReplicaURL == "" {
+		rep.fail(i, errors.New("requires DATABASE_READ_REPLICA_URL"))
 	}
 
 	i = rep.add("PORT", "port (1-65535)", c.Port, false, false)
@@ -447,11 +528,29 @@ func Validate() (Config, Report) {
 		rep.fail(i, fmt.Errorf("PORT %q is not a port number between 1 and 65535", c.Port))
 	}
 
-	i = rep.add("STELLAR_RPC_URL", "URL", c.RPCURL, false, false)
-	if c.RPCURL == "" {
-		rep.fail(i, fmt.Errorf("STELLAR_RPC_URL is required for NETWORK=%s", c.Network))
-	} else if err := validateURL(c.RPCURL); err != nil {
-		rep.fail(i, fmt.Errorf("STELLAR_RPC_URL: %w", err))
+	i = rep.add("GRPC_PORT", "port (1-65535) or 0 to disable", c.GRPCPort, false, false)
+	if c.GRPCPort != "0" {
+		if n, err := strconv.Atoi(c.GRPCPort); err != nil || n < 1 || n > 65535 {
+			rep.fail(i, fmt.Errorf("GRPC_PORT %q is not a port number between 1 and 65535 (or 0 to disable)", c.GRPCPort))
+		}
+	}
+
+	i = rep.add("REDIS_URL", "redis:// or rediss:// URL; empty disables", c.RedisURL, false, true)
+	if c.RedisURL != "" {
+		if err := validateRedisURL(c.RedisURL); err != nil {
+			rep.fail(i, fmt.Errorf("REDIS_URL: %w", err))
+		}
+	}
+
+	c.loadRPCEndpoints(&rep, preset)
+
+	gapLedgersValue := envOr("COVERAGE_GAP_LEDGERS", "100")
+	i = rep.add("COVERAGE_GAP_LEDGERS", "positive uint32", gapLedgersValue, false, false)
+	gapLedgers, err := strconv.ParseUint(gapLedgersValue, 10, 32)
+	if err != nil || gapLedgers == 0 {
+		rep.fail(i, fmt.Errorf("COVERAGE_GAP_LEDGERS %q must be a positive uint32", gapLedgersValue))
+	} else {
+		c.CoverageGapLedgers = uint32(gapLedgers)
 	}
 
 	i = rep.add("HORIZON_URL", "URL", c.HorizonURL, false, false)
@@ -473,19 +572,17 @@ func Validate() (Config, Report) {
 		rep.fail(i, errors.New("STELLAR_NETWORK_PASSPHRASE is required"))
 	}
 
-	i = rep.add("COVERAGE_LEDGER_ID", "contract ID", c.CoverageLedgerID, true, false)
-	if c.CoverageLedgerID == "" {
-		rep.fail(i, errors.New("COVERAGE_LEDGER_ID is required"))
+	for _, contract := range []struct{ name, value string }{
+		{"COVERAGE_LEDGER_ID", c.CoverageLedgerID},
+		{"REPORTER_REGISTRY_ID", c.ReporterRegistryID},
+	} {
+		i = rep.add(contract.name, "contract ID", contract.value, true, false)
+		if contract.value == "" {
+			rep.fail(i, fmt.Errorf("%s is required", contract.name))
+		} else if !strkey.IsValidContractAddress(contract.value) {
+			rep.fail(i, fmt.Errorf("%s %q is not a contract address (must start with C)", contract.name, contract.value))
+		}
 	}
-
-	i = rep.add("REPORTER_REGISTRY_ID", "contract ID", c.ReporterRegistryID, true, false)
-	if c.ReporterRegistryID == "" {
-		rep.fail(i, errors.New("REPORTER_REGISTRY_ID is required"))
-	}
-	// A key without the admin token could never be used, and a token with no
-	// key registers nothing, so refuse both half-configurations.
-	if c.WebhookEncryptionKey != "" && c.WebhookAdminToken == "" {
-		errs = append(errs, errors.New("WEBHOOK_ADMIN_TOKEN and WEBHOOK_ENCRYPTION_KEY must be configured together"))
 
 	startValue := envOr("START_LEDGER", "0")
 	i = rep.add("START_LEDGER", "uint32", startValue, false, false)
@@ -496,126 +593,71 @@ func Validate() (Config, Report) {
 		c.StartLedger = uint32(start)
 	}
 
+	workersValue := envOr("INGEST_WORKERS", "2")
+	i = rep.add("INGEST_WORKERS", "positive integer", workersValue, false, false)
+	workers, err := strconv.Atoi(workersValue)
+	if err != nil || workers < 1 {
+		rep.fail(i, errors.New("INGEST_WORKERS must be a positive integer"))
+	} else {
+		c.IngestWorkers = workers
+	}
+
+	depthValue := envOr("REORG_MAX_DEPTH", "720")
+	i = rep.add("REORG_MAX_DEPTH", "uint32; 0 disables the check", depthValue, false, false)
+	depth, err := strconv.ParseUint(depthValue, 10, 32)
+	if err != nil {
+		rep.fail(i, fmt.Errorf("REORG_MAX_DEPTH %q is not a uint32", depthValue))
+	} else {
+		c.ReorgMaxDepth = uint32(depth)
+	}
+
+	batchValue := envOr("INGEST_BATCH_SIZE", "200")
+	i = rep.add("INGEST_BATCH_SIZE", "positive integer", batchValue, false, false)
+	batch, err := strconv.Atoi(batchValue)
+	if err != nil || batch < 1 {
+		rep.fail(i, errors.New("INGEST_BATCH_SIZE must be a positive integer"))
+	} else {
+		c.IngestBatchSize = batch
+	}
+
+	i = rep.add("INGEST_EVENT_TYPES", "comma-separated event types; empty for all", os.Getenv("INGEST_EVENT_TYPES"), false, false)
+	if c.EventFilter, err = LoadEventFilter(); err != nil {
+		rep.fail(i, err)
+	} else if (c.PosterSecret != "" || c.PosterSecretName != "") && !c.EventFilter.Allows(soroban.EventSupplyPosted) {
+		// The poster skips a supply it can see was posted; blind to its own
+		// posts it would submit a transaction on every tick.
+		rep.fail(i, errors.New("INGEST_EVENT_TYPES must include supply_posted on an instance that posts supply"))
+	}
+
+	i = rep.add("SECRETS_PROVIDER", "enum: env | ssm | gcp", c.SecretsProvider, false, false)
+	switch c.SecretsProvider {
+	case secrets.Env, secrets.SSM, secrets.GCP:
+	default:
+		rep.fail(i, fmt.Errorf("SECRETS_PROVIDER %q is not one of env, ssm, gcp", c.SecretsProvider))
+	}
+	rep.add("SUPPLY_POSTER_SECRET_NAME", "string", c.PosterSecretName, false, false)
+	rep.add("DATABASE_PASSWORD_SECRET_NAME", "string", c.DatabasePasswordName, false, false)
+
 	i = rep.add("SUPPLY_POSTER_SECRET", "Stellar secret seed", c.PosterSecret, false, true)
-	if c.PosterSecret != "" {
+	fileIdx := rep.add("SUPPLY_POSTER_SECRET_FILE", "path", os.Getenv("SUPPLY_POSTER_SECRET_FILE"), false, false)
+	if posterSecretErr != nil {
+		rep.fail(fileIdx, posterSecretErr)
+	} else if c.PosterSecret != "" && c.PosterSecretName == "" {
+		// With SUPPLY_POSTER_SECRET_NAME set this value is ignored, so it is
+		// only worth refusing when it is the one that will sign.
 		if _, err := keypair.ParseFull(c.PosterSecret); err != nil {
 			rep.fail(i, errors.New("SUPPLY_POSTER_SECRET is not a valid secret seed"))
 		}
 	}
 
-	adminIdx := rep.add("WEBHOOK_ADMIN_TOKEN", "string", c.WebhookAdminToken, false, true)
-	keyIdx := rep.add("WEBHOOK_ENCRYPTION_KEY", "base64-encoded 32-byte key", c.WebhookEncryptionKey, false, true)
-	if (c.WebhookAdminToken == "") != (c.WebhookEncryptionKey == "") {
-		err := errors.New("WEBHOOK_ADMIN_TOKEN and WEBHOOK_ENCRYPTION_KEY must be configured together")
-		rep.fail(adminIdx, err)
-		rep.mark(keyIdx, err)
-	}
-	if len(c.WebhookAPIKeys) > 0 && c.WebhookAdminToken == "" {
-		errs = append(errs, errors.New("WEBHOOK_API_KEYS requires WEBHOOK_ADMIN_TOKEN and WEBHOOK_ENCRYPTION_KEY"))
-	}
-	if c.WebhookSigningSecret != "" && c.WebhookAdminToken == "" {
-		errs = append(errs, errors.New("WEBHOOK_ADMIN_TOKEN and WEBHOOK_SIGNING_SECRET must be configured together"))
-	}
-	if c.WebhookAdminToken != "" && c.WebhookEncryptionKey == "" && c.WebhookSigningSecret == "" {
-		errs = append(errs, errors.New("WEBHOOK_ADMIN_TOKEN is set but neither WEBHOOK_ENCRYPTION_KEY nor WEBHOOK_SIGNING_SECRET is configured"))
-	}
-	if c.WebhookEncryptionKey != "" {
-		key, err := base64.StdEncoding.DecodeString(c.WebhookEncryptionKey)
-		if err != nil || len(key) != 32 {
-			rep.fail(keyIdx, errors.New("WEBHOOK_ENCRYPTION_KEY must be base64-encoded 32-byte key"))
-		}
-	}
-
-	start, err := strconv.ParseUint(envOr("START_LEDGER", "0"), 10, 32)
-	if err != nil {
-		errs = append(errs, fmt.Errorf("START_LEDGER: %w", err))
-	}
-	c.StartLedger = uint32(start)
-
-	workers, err := strconv.Atoi(envOr("INGEST_WORKERS", "2"))
-	if err != nil || workers < 1 {
-		errs = append(errs, errors.New("INGEST_WORKERS must be a positive integer"))
-	} else {
-		c.IngestWorkers = workers
-	}
-
-	durations := []struct {
-		name string
-		def  string
-		dst  *time.Duration
-	}{
-		{"INGEST_INTERVAL", "10s", &c.IngestInterval},
-		{"POST_INTERVAL", "15m", &c.PostInterval},
-		{"RECONCILE_INTERVAL", "15m", &c.ReconcileInterval},
-		{"REPOST_AFTER", "6h", &c.RepostAfter},
-		{"TOML_INTERVAL", "6h", &c.TomlInterval},
-		{"WEBHOOK_INTERVAL", "1m", &c.WebhookInterval},
-		{"KEEP_AWAKE_INTERVAL", "10m", &c.KeepAwakeInterval},
-		{"REPORTER_INTERVAL", "5s", &c.ReporterInterval},
-		{"HTTP_KEEPALIVE_TIMEOUT", "90s", &c.HTTPKeepAlive},
-	}
-	// minInterval is the floor for intervals whose tick hits an external
-	// service (RPC, Horizon, or an HTTP endpoint). Zero or negative intervals
-	// would panic in time.NewTicker, so every interval must be positive.
-	const minInterval = time.Second
-
-	externalIntervals := map[string]bool{
-		"INGEST_INTERVAL":     true,
-		"POST_INTERVAL":       true,
-		"RECONCILE_INTERVAL":  true,
-		"TOML_INTERVAL":       true,
-		"KEEP_AWAKE_INTERVAL": true,
-		{"REPORTER_STALE_THRESHOLD", "720h", &c.ReporterStaleThreshold},
-		{"SHUTDOWN_TIMEOUT", "30s", &c.ShutdownTimeout},
-	}
-	for _, d := range durations {
-		value := envOr(d.name, d.def)
-		i := rep.add(d.name, "duration", value, false, false)
-		v, err := time.ParseDuration(value)
-		if err != nil {
-			rep.fail(i, fmt.Errorf("%s %q is not a duration (e.g. 10s, 15m, 6h)", d.name, value))
-			continue
-		}
-		if v <= 0 {
-			rep.fail(i, fmt.Errorf("%s %q must be positive", d.name, value))
-			continue
-		}
-		if v <= 0 {
-			errs = append(errs, fmt.Errorf("%s must be positive, got %s", d.name, v))
-			continue
-		}
-		if externalIntervals[d.name] && v < minInterval {
-			errs = append(errs, fmt.Errorf("%s must be at least %s, got %s", d.name, minInterval, v))
-			continue
-		}
-		*d.dst = v
-	}
-	if c.ReporterStaleThreshold < 0 {
-		errs = append(errs, errors.New("REPORTER_STALE_THRESHOLD must not be negative"))
-	}
-
-	if c.CoverageLedgerID != "" && !strkey.IsValidContractAddress(c.CoverageLedgerID) {
-		errs = append(errs, fmt.Errorf("COVERAGE_LEDGER_ID %q is not a contract address (must start with C)", c.CoverageLedgerID))
-	}
-	if c.ReporterRegistryID != "" && !strkey.IsValidContractAddress(c.ReporterRegistryID) {
-		errs = append(errs, fmt.Errorf("REPORTER_REGISTRY_ID %q is not a contract address (must start with C)", c.ReporterRegistryID))
-	}
-
-	for _, u := range []struct {
-		name, val string
-	}{
-		{"STELLAR_RPC_URL", c.RPCURL},
-		{"HORIZON_URL", c.HorizonURL},
-		{"HORIZON_CHECK_URL", c.HorizonCheckURL},
-	} {
-		if u.val == "" {
-			continue
-		}
-		parsed, err := url.ParseRequestURI(u.val)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
-			errs = append(errs, fmt.Errorf("%s must be an absolute http(s) URL, got %q", u.name, u.val))
-		}
-	}
+	c.loadWebhooks(&rep)
+	c.loadDurations(&rep)
+	c.loadDBTimeouts(&rep)
+	c.loadRateLimits(&rep)
+	c.loadRequestLimits(&rep)
+	c.loadQueryCache(&rep)
+	c.loadBackup(&rep)
+	c.loadPushgateway(&rep)
 
 	i = rep.add("KEEP_AWAKE_URL", `URL or "none"`, c.KeepAwakeURL, false, false)
 	if c.KeepAwakeURL != "" {
@@ -632,6 +674,7 @@ func Validate() (Config, Report) {
 		{"INCLUSION_FEE", &c.InclusionFee},
 		{"RESOURCE_FEE_MARGIN_PCT", &c.ResourceFeeMarginPct},
 		{"POSTER_LOW_BALANCE_STROOPS", &c.PosterLowBalanceStroops},
+		{"POSTER_MAX_BATCH", &c.PosterMaxBatch},
 	}
 	for _, f := range int64s {
 		value := os.Getenv(f.name)
@@ -647,46 +690,129 @@ func Validate() (Config, Report) {
 		*f.dst = n
 	}
 
-	retention, err := strconv.Atoi(envOr("RETENTION_DAYS", "365"))
+	reporterDecayValue := envOr("REPORTER_SCORE_DECAY_PER_DAY", "100")
+	i = rep.add("REPORTER_SCORE_DECAY_PER_DAY", "non-negative int64", reporterDecayValue, false, false)
+	reporterDecay, err := strconv.ParseInt(reporterDecayValue, 10, 64)
+	if err != nil || reporterDecay < 0 {
+		rep.fail(i, fmt.Errorf("REPORTER_SCORE_DECAY_PER_DAY %q is not a non-negative int64", reporterDecayValue))
+	} else {
+		c.ReporterScoreDecayPerDay = reporterDecay
+	}
+
+	dlqAttemptsValue := envOr("EVENT_DLQ_MAX_ATTEMPTS", "5")
+	i = rep.add("EVENT_DLQ_MAX_ATTEMPTS", "positive integer", dlqAttemptsValue, false, false)
+	dlqAttempts, err := strconv.Atoi(dlqAttemptsValue)
+	if err != nil || dlqAttempts < 1 {
+		rep.fail(i, fmt.Errorf("EVENT_DLQ_MAX_ATTEMPTS must be a positive integer, got %q", dlqAttemptsValue))
+	} else {
+		c.EventDLQMaxAttempts = dlqAttempts
+	}
+
+	retentionValue := profile.envOr("RETENTION_DAYS", "365")
+	i = rep.add("RETENTION_DAYS", "non-negative integer", retentionValue, false, false)
+	retention, err := strconv.Atoi(retentionValue)
 	if err != nil || retention < 0 {
-		errs = append(errs, fmt.Errorf("RETENTION_DAYS must be a non-negative integer, got %q", os.Getenv("RETENTION_DAYS")))
+		rep.fail(i, fmt.Errorf("RETENTION_DAYS must be a non-negative integer, got %q", retentionValue))
 	} else {
 		c.RetentionDays = retention
 	}
 
-	if v := os.Getenv("ENABLE_GRAPHQL"); v != "" {
-		enabled, err := strconv.ParseBool(v)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("ENABLE_GRAPHQL: %w", err))
-		} else {
-			c.GraphQLEnabled = enabled
-		}
+	poolMaxValue := envOr("DATABASE_POOL_MAX_CONNS", "0")
+	i = rep.add("DATABASE_POOL_MAX_CONNS", "non-negative integer; 0 uses the pool default", poolMaxValue, false, false)
+	poolMax, err := strconv.ParseInt(poolMaxValue, 10, 32)
+	if err != nil || poolMax < 0 {
+		rep.fail(i, fmt.Errorf("DATABASE_POOL_MAX_CONNS %q is not a non-negative integer", poolMaxValue))
+	} else {
+		c.DatabasePoolMaxConns = int32(poolMax)
 	}
 
-	c.MaxRPCDriftLedgers = 10
-	if v := os.Getenv("MAX_RPC_DRIFT_LEDGERS"); v != "" {
-		n, err := strconv.ParseUint(v, 10, 32)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("MAX_RPC_DRIFT_LEDGERS: %w", err))
-		} else {
-			c.MaxRPCDriftLedgers = uint32(n)
-		}
+	idleValue := envOr("DATABASE_POOL_MAX_CONN_IDLE_TIME", "30m")
+	i = rep.add("DATABASE_POOL_MAX_CONN_IDLE_TIME", "duration; 0 keeps the pool default", idleValue, false, false)
+	idle, err := time.ParseDuration(idleValue)
+	if err != nil || idle < 0 {
+		rep.fail(i, fmt.Errorf("DATABASE_POOL_MAX_CONN_IDLE_TIME %q is not a non-negative duration (e.g. 30m, 1h)", idleValue))
+	} else {
+		c.DatabasePoolMaxConnIdleTime = idle
 	}
 
-	return c, errors.Join(errs...)
+	retriesValue := envOr("DATABASE_CONNECT_RETRIES", "5")
+	i = rep.add("DATABASE_CONNECT_RETRIES", "non-negative integer", retriesValue, false, false)
+	retries, err := strconv.Atoi(retriesValue)
+	if err != nil || retries < 0 {
+		rep.fail(i, fmt.Errorf("DATABASE_CONNECT_RETRIES must be a non-negative integer, got %q", retriesValue))
+	} else {
+		c.DatabaseConnectRetries = retries
+	}
+
+	retryBaseValue := envOr("DATABASE_RETRY_BASE_DELAY", "200ms")
+	i = rep.add("DATABASE_RETRY_BASE_DELAY", "non-negative duration", retryBaseValue, false, false)
+	retryBase, err := time.ParseDuration(retryBaseValue)
+	if err != nil || retryBase < 0 {
+		rep.fail(i, fmt.Errorf("DATABASE_RETRY_BASE_DELAY %q is not a non-negative duration (e.g. 200ms, 1s)", retryBaseValue))
+	} else {
+		c.DatabaseRetryBaseDelay = retryBase
+	}
+
+	retryMaxValue := envOr("DATABASE_RETRY_MAX_DELAY", "5s")
+	i = rep.add("DATABASE_RETRY_MAX_DELAY", "non-negative duration", retryMaxValue, false, false)
+	retryMax, err := time.ParseDuration(retryMaxValue)
+	if err != nil || retryMax < 0 {
+		rep.fail(i, fmt.Errorf("DATABASE_RETRY_MAX_DELAY %q is not a non-negative duration (e.g. 5s, 30s)", retryMaxValue))
+	} else {
+		c.DatabaseRetryMaxDelay = retryMax
+	}
+
+	archiveRetentionValue := envOr("ARCHIVE_RETENTION_DAYS", "0")
+	i = rep.add("ARCHIVE_RETENTION_DAYS", "non-negative integer", archiveRetentionValue, false, false)
+	archiveRetention, err := strconv.Atoi(archiveRetentionValue)
+	if err != nil || archiveRetention < 0 {
+		rep.fail(i, fmt.Errorf("ARCHIVE_RETENTION_DAYS must be a non-negative integer, got %q", archiveRetentionValue))
+	} else {
+		c.ArchiveRetentionDays = archiveRetention
+	}
+	bools := []struct {
+		name string
+		def  bool
+		dst  *bool
+	}{
+		{"DECIMAL_CHECK_ENABLED", true, &c.DecimalCheckEnabled},
+		{"METRICS_ENABLED", false, &c.MetricsEnabled},
+		{"ENABLE_GRAPHQL", false, &c.GraphQLEnabled},
+		{"DATABASE_AUTO_MIGRATE", true, &c.DatabaseAutoMigrate},
+		{"API_KEY_AUTH_ENABLED", false, &c.APIKeyAuthEnabled},
+	}
+	for _, f := range bools {
+		value := profile.envOr(f.name, strconv.FormatBool(f.def))
+		i := rep.add(f.name, "boolean", value, false, false)
+		enabled, err := strconv.ParseBool(value)
+		if err != nil {
+			rep.fail(i, fmt.Errorf("%s: %w", f.name, err))
+			continue
+		}
+		*f.dst = enabled
+	}
+	_ = rep.add("ENVIRONMENT", "string", c.Environment, false, false)
+
 	corsValue := envOr("CORS_ORIGINS", "*")
 	i = rep.add("CORS_ORIGINS", "comma-separated origins or *", corsValue, false, false)
+	seenOrigins := make(map[string]bool)
 	for _, origin := range strings.Split(corsValue, ",") {
 		origin = strings.TrimSpace(origin)
 		if origin == "" {
 			continue
 		}
 		if origin != "*" {
-			if err := validateURL(origin); err != nil {
+			normalized, err := normalizeOrigin(origin)
+			if err != nil {
 				rep.fail(i, fmt.Errorf("CORS_ORIGINS entry %q is not \"*\" or an http(s) origin: %w", origin, err))
 				continue
 			}
+			origin = normalized
 		}
+		if seenOrigins[origin] {
+			continue
+		}
+		seenOrigins[origin] = true
 		c.CORSOrigins = append(c.CORSOrigins, origin)
 	}
 	if len(c.CORSOrigins) == 0 {
@@ -701,6 +827,419 @@ func Validate() (Config, Report) {
 	}
 
 	return c, rep
+}
+
+// loadRPCEndpoints fills RPCURL and RPCURLs. RPC_URLS, when set, is the whole
+// list in failover order; otherwise the list starts with the single configured
+// endpoint (STELLAR_RPC_URL, RPC_URL or the network preset). STELLAR_RPC_URLS
+// adds further endpoints to either.
+func (c *Config) loadRPCEndpoints(rep *Report, preset Preset) {
+	add := func(u string) {
+		if u = strings.TrimSpace(u); u != "" && !slices.Contains(c.RPCURLs, u) {
+			c.RPCURLs = append(c.RPCURLs, u)
+		}
+	}
+	list := os.Getenv("RPC_URLS")
+	for _, u := range strings.Split(list, ",") {
+		add(u)
+	}
+	if len(c.RPCURLs) == 0 {
+		add(envOr("STELLAR_RPC_URL", envOr("RPC_URL", preset.RPCURL)))
+	}
+	if len(c.RPCURLs) > 0 {
+		c.RPCURL = c.RPCURLs[0]
+	}
+
+	i := rep.add("STELLAR_RPC_URL", "URL", c.RPCURL, false, false)
+	if c.RPCURL == "" {
+		rep.fail(i, fmt.Errorf("STELLAR_RPC_URL is required for NETWORK=%s", c.Network))
+	} else if err := validateURL(c.RPCURL); err != nil {
+		rep.fail(i, fmt.Errorf("STELLAR_RPC_URL: %w", err))
+	}
+	i = rep.add("RPC_URLS", "comma-separated URLs", list, false, false)
+	for n, u := range c.RPCURLs {
+		if n == 0 {
+			continue // Reported as STELLAR_RPC_URL above.
+		}
+		if err := validateURL(u); err != nil {
+			rep.fail(i, fmt.Errorf("RPC_URLS: %q: %w", u, err))
+		}
+	}
+
+	extra := os.Getenv("STELLAR_RPC_URLS")
+	i = rep.add("STELLAR_RPC_URLS", "comma-separated URLs", extra, false, false)
+	for _, u := range strings.Split(extra, ",") {
+		if u = strings.TrimSpace(u); u == "" {
+			continue
+		}
+		if err := validateURL(u); err != nil {
+			rep.fail(i, fmt.Errorf("STELLAR_RPC_URLS: %q: %w", u, err))
+			continue
+		}
+		add(u)
+	}
+
+	driftValue := envOr("MAX_RPC_DRIFT_LEDGERS", "10")
+	i = rep.add("MAX_RPC_DRIFT_LEDGERS", "uint32", driftValue, false, false)
+	drift, err := strconv.ParseUint(driftValue, 10, 32)
+	if err != nil {
+		rep.fail(i, fmt.Errorf("MAX_RPC_DRIFT_LEDGERS %q is not a uint32", driftValue))
+		return
+	}
+	c.MaxRPCDriftLedgers = uint32(drift)
+}
+
+// loadWebhooks checks that the webhook variables form a usable combination: an
+// admin token with at least one feature key, and no feature key without it.
+func (c *Config) loadWebhooks(rep *Report) {
+	adminIdx := rep.add("WEBHOOK_ADMIN_TOKEN", "string", c.WebhookAdminToken, false, true)
+	keyIdx := rep.add("WEBHOOK_ENCRYPTION_KEY", "base64-encoded 32-byte key", c.WebhookEncryptionKey, false, true)
+	signingIdx := rep.add("WEBHOOK_SIGNING_SECRET", "string", c.WebhookSigningSecret, false, true)
+	if c.WebhookAdminToken == "" {
+		if c.WebhookEncryptionKey != "" {
+			err := errors.New("WEBHOOK_ADMIN_TOKEN and WEBHOOK_ENCRYPTION_KEY must be configured together")
+			rep.fail(adminIdx, err)
+			rep.mark(keyIdx, err)
+		}
+		if c.WebhookSigningSecret != "" {
+			err := errors.New("WEBHOOK_ADMIN_TOKEN and WEBHOOK_SIGNING_SECRET must be configured together")
+			rep.fail(adminIdx, err)
+			rep.mark(signingIdx, err)
+		}
+	} else if c.WebhookEncryptionKey == "" && c.WebhookSigningSecret == "" {
+		rep.fail(adminIdx, errors.New("WEBHOOK_ADMIN_TOKEN is set but neither WEBHOOK_ENCRYPTION_KEY nor WEBHOOK_SIGNING_SECRET is configured"))
+	}
+	if c.WebhookEncryptionKey != "" {
+		key, err := base64.StdEncoding.DecodeString(c.WebhookEncryptionKey)
+		if err != nil || len(key) != 32 {
+			rep.fail(keyIdx, errors.New("WEBHOOK_ENCRYPTION_KEY must be base64-encoded 32-byte key"))
+		}
+	}
+
+	rawKeys := os.Getenv("WEBHOOK_API_KEYS")
+	i := rep.add("WEBHOOK_API_KEYS", "comma-separated keys", rawKeys, false, true)
+	if rawKeys == "" {
+		return
+	}
+	keys, err := parseWebhookAPIKeys(rawKeys, c.WebhookAdminToken)
+	if err != nil {
+		rep.fail(i, err)
+		return
+	}
+	c.WebhookAPIKeys = keys
+	if c.WebhookAdminToken == "" || c.WebhookEncryptionKey == "" {
+		rep.fail(i, errors.New("WEBHOOK_API_KEYS requires WEBHOOK_ADMIN_TOKEN and WEBHOOK_ENCRYPTION_KEY"))
+	}
+}
+
+// loadBackup reads the BACKUP_* variables. BACKUP_INTERVAL is read with the
+// other durations.
+func (c *Config) loadBackup(rep *Report) {
+	b := &c.Backup
+	b.Bucket = strings.TrimSpace(os.Getenv("BACKUP_S3_BUCKET"))
+	rep.add("BACKUP_S3_BUCKET", "string; empty disables backups", b.Bucket, false, false)
+
+	b.Endpoint = strings.TrimRight(os.Getenv("BACKUP_S3_ENDPOINT"), "/")
+	i := rep.add("BACKUP_S3_ENDPOINT", "URL; empty means AWS S3", b.Endpoint, false, false)
+	if b.Endpoint != "" {
+		if err := validateURL(b.Endpoint); err != nil {
+			rep.fail(i, fmt.Errorf("BACKUP_S3_ENDPOINT: %w", err))
+		}
+	}
+
+	b.Region = envOr("BACKUP_S3_REGION", "us-east-1")
+	rep.add("BACKUP_S3_REGION", "string", b.Region, false, false)
+	b.Prefix = os.Getenv("BACKUP_S3_PREFIX")
+	rep.add("BACKUP_S3_PREFIX", "string", b.Prefix, false, false)
+
+	pathStyle := envOr("BACKUP_S3_PATH_STYLE", "false")
+	i = rep.add("BACKUP_S3_PATH_STYLE", "boolean", pathStyle, false, false)
+	enabled, err := strconv.ParseBool(pathStyle)
+	if err != nil {
+		rep.fail(i, fmt.Errorf("BACKUP_S3_PATH_STYLE: %w", err))
+	}
+	b.PathStyle = enabled
+
+	b.AccessKeyID = os.Getenv("BACKUP_S3_ACCESS_KEY_ID")
+	b.SecretAccessKey = os.Getenv("BACKUP_S3_SECRET_ACCESS_KEY")
+	i = rep.add("BACKUP_S3_ACCESS_KEY_ID", "string", b.AccessKeyID, false, true)
+	secretIdx := rep.add("BACKUP_S3_SECRET_ACCESS_KEY", "string", b.SecretAccessKey, false, true)
+	if (b.AccessKeyID == "") != (b.SecretAccessKey == "") {
+		err := errors.New("BACKUP_S3_ACCESS_KEY_ID and BACKUP_S3_SECRET_ACCESS_KEY must be configured together")
+		rep.fail(i, err)
+		rep.mark(secretIdx, err)
+	}
+
+	keep := envOr("BACKUP_KEEP", "7")
+	i = rep.add("BACKUP_KEEP", "non-negative integer", keep, false, false)
+	n, err := strconv.Atoi(keep)
+	if err != nil || n < 0 {
+		rep.fail(i, fmt.Errorf("BACKUP_KEEP must be a non-negative integer, got %q", keep))
+		return
+	}
+	b.Keep = n
+}
+
+func (c *Config) loadPushgateway(rep *Report) {
+	p, err := LoadPushgateway()
+	c.Pushgateway = p
+	// A URL with credentials in it is an error, and must not be printed.
+	i := rep.add("PUSHGATEWAY_URL", "URL; empty disables pushing", p.URL, false, strings.Contains(p.URL, "@"))
+	rep.add("PUSHGATEWAY_USERNAME", "string", p.Username, false, false)
+	rep.add("PUSHGATEWAY_PASSWORD", "string", p.Password, false, true)
+	if err != nil {
+		rep.fail(i, err)
+	}
+}
+
+// LoadPushgateway reads the PUSHGATEWAY_* variables alone, for subcommands that
+// run without the rest of the configuration.
+func LoadPushgateway() (Pushgateway, error) {
+	p := Pushgateway{
+		URL:      strings.TrimRight(strings.TrimSpace(os.Getenv("PUSHGATEWAY_URL")), "/"),
+		Username: os.Getenv("PUSHGATEWAY_USERNAME"),
+		Password: os.Getenv("PUSHGATEWAY_PASSWORD"),
+	}
+	if p.URL == "" {
+		return p, nil
+	}
+	// Errors about the URL are logged, so it must not carry the password. The
+	// parse error is dropped because it quotes the URL.
+	u, err := url.Parse(p.URL)
+	if err != nil {
+		return p, errors.New("PUSHGATEWAY_URL is not a valid URL")
+	}
+	if u.User != nil {
+		return p, errors.New("PUSHGATEWAY_URL must not contain credentials; use PUSHGATEWAY_USERNAME and PUSHGATEWAY_PASSWORD")
+	}
+	if err := validateURL(p.URL); err != nil {
+		return p, fmt.Errorf("PUSHGATEWAY_URL: %w", err)
+	}
+	return p, nil
+}
+
+// minInterval is the floor for intervals whose tick hits an external service
+// (RPC, Horizon, or an HTTP endpoint).
+const minInterval = time.Second
+
+func (c *Config) loadDurations(rep *Report) {
+	durations := []struct {
+		name string
+		def  string
+		dst  *time.Duration
+		// external intervals are held to minInterval.
+		external bool
+		// zeroDisables accepts 0, which turns the check off.
+		zeroDisables bool
+	}{
+		{name: "INGEST_INTERVAL", def: "10s", dst: &c.IngestInterval, external: true},
+		{name: "POST_INTERVAL", def: "15m", dst: &c.PostInterval, external: true},
+		{name: "RECONCILE_INTERVAL", def: "15m", dst: &c.ReconcileInterval, external: true, zeroDisables: true},
+		{name: "VACUUM_INTERVAL", def: "0s", dst: &c.VacuumInterval, external: true, zeroDisables: true},
+		{name: "ANALYZE_INTERVAL", def: "0s", dst: &c.AnalyzeInterval, external: true, zeroDisables: true},
+		{name: "REPOST_AFTER", def: "6h", dst: &c.RepostAfter},
+		{name: "TOML_INTERVAL", def: "6h", dst: &c.TomlInterval, external: true},
+		{name: "WEBHOOK_INTERVAL", def: "1m", dst: &c.WebhookInterval},
+		{name: "KEEP_AWAKE_INTERVAL", def: "10m", dst: &c.KeepAwakeInterval, external: true},
+		{name: "REPORTER_INTERVAL", def: "5s", dst: &c.ReporterInterval},
+		{name: "REORG_CHECK_INTERVAL", def: "1m", dst: &c.ReorgCheckInterval, external: true},
+		{name: "HTTP_KEEPALIVE_TIMEOUT", def: "90s", dst: &c.HTTPKeepAlive},
+		{name: "REPORTER_STALE_THRESHOLD", def: "720h", dst: &c.ReporterStaleThreshold, zeroDisables: true},
+		{name: "REPORTER_SCORE_INTERVAL", def: "1h", dst: &c.ReporterScoreInterval},
+		{name: "REPORTER_SCORE_GRACE", def: "720h", dst: &c.ReporterScoreGrace, zeroDisables: true},
+		{name: "EVENT_DLQ_INTERVAL", def: "1m", dst: &c.EventDLQInterval},
+		{name: "EVENT_DLQ_RETRY_BASE", def: "30s", dst: &c.EventDLQRetryBase},
+		{name: "BACKUP_INTERVAL", def: "24h", dst: &c.Backup.Interval, external: true},
+		{name: "RPC_FAILOVER_COOLDOWN", def: "30s", dst: &c.RPCFailoverCooldown, zeroDisables: true},
+		{name: "REDIS_CACHE_TTL", def: "30s", dst: &c.RedisCacheTTL},
+		{name: "SHUTDOWN_TIMEOUT", def: "30s", dst: &c.ShutdownTimeout},
+	}
+	for _, d := range durations {
+		value := envOr(d.name, d.def)
+		i := rep.add(d.name, "duration", value, false, false)
+		v, err := time.ParseDuration(value)
+		switch {
+		case err != nil:
+			rep.fail(i, fmt.Errorf("%s %q is not a duration (e.g. 10s, 15m, 6h)", d.name, value))
+		case d.zeroDisables && v < 0:
+			rep.fail(i, fmt.Errorf("%s must not be negative, got %s", d.name, v))
+		case !d.zeroDisables && v <= 0:
+			// time.NewTicker panics on these.
+			rep.fail(i, fmt.Errorf("%s must be positive, got %s", d.name, v))
+		case d.zeroDisables && v == 0:
+			// Zero turns the check off and bypasses the external floor.
+			*d.dst = 0
+		case d.external && v < minInterval:
+			rep.fail(i, fmt.Errorf("%s must be at least %s, got %s", d.name, minInterval, v))
+		default:
+			*d.dst = v
+		}
+	}
+}
+
+// loadDBTimeouts reads the per-query-type database timeouts. DB_READ_TIMEOUT,
+// DB_WRITE_TIMEOUT and DB_MIGRATION_TIMEOUT are the documented names;
+// DB_QUERY_TIMEOUT_* aliases are accepted as well so deployments can use the
+// more explicit form.
+func (c *Config) loadDBTimeouts(rep *Report) {
+	load := func(names []string, def string) time.Duration {
+		name, value := names[0], os.Getenv(names[0])
+		if value == "" {
+			for _, alias := range names[1:] {
+				if v := os.Getenv(alias); v != "" {
+					name, value = alias, v
+					break
+				}
+			}
+		}
+		if value == "" {
+			value = def
+		}
+		i := rep.add(name, "positive duration", value, false, false)
+		v, err := time.ParseDuration(value)
+		if err != nil {
+			rep.fail(i, fmt.Errorf("%s %q is not a duration (e.g. 500ms, 10s, 30s)", name, value))
+			return 0
+		}
+		if v <= 0 {
+			rep.fail(i, fmt.Errorf("%s must be positive, got %s", name, v))
+			return 0
+		}
+		return v
+	}
+
+	base := load([]string{"DB_QUERY_TIMEOUT"}, "30s")
+	if base <= 0 {
+		base = 30 * time.Second
+	}
+	c.DBQueryTimeout = base
+	def := base.String()
+	c.DBReadTimeout = load([]string{"DB_READ_TIMEOUT", "DB_QUERY_TIMEOUT_READ"}, def)
+	c.DBWriteTimeout = load([]string{"DB_WRITE_TIMEOUT", "DB_QUERY_TIMEOUT_WRITE"}, def)
+	c.DBMigrationTimeout = load([]string{"DB_MIGRATION_TIMEOUT", "DB_QUERY_TIMEOUT_MIGRATION"}, "5m")
+	c.DBPingTimeout = load([]string{"DB_PING_TIMEOUT"}, "5s")
+}
+
+// loadRequestLimits reads the API request body size limit.
+func (c *Config) loadRequestLimits(rep *Report) {
+	value := envOr("MAX_REQUEST_BODY_BYTES", "1048576")
+	i := rep.add("MAX_REQUEST_BODY_BYTES", "non-negative integer; 0 disables the limit", value, false, false)
+	n, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || n < 0 {
+		rep.fail(i, fmt.Errorf("MAX_REQUEST_BODY_BYTES %q must be a non-negative integer", value))
+		return
+	}
+	c.MaxRequestBodyBytes = n
+}
+
+// loadQueryCache reads the per-endpoint query result cache settings. TTLS is
+// a comma-separated list of route-pattern=duration pairs, for example
+// "/v1/stats=60s,/v1/assets=15s". Route patterns are the OpenAPI route patterns
+// the API serves (routes.go).
+func (c *Config) loadQueryCache(rep *Report) {
+	ttlValue := envOr("QUERY_CACHE_TTL", "30s")
+	i := rep.add("QUERY_CACHE_TTL", "duration; 0 disables the default cache", ttlValue, false, false)
+	ttl, err := time.ParseDuration(ttlValue)
+	if err != nil || ttl < 0 {
+		rep.fail(i, fmt.Errorf("QUERY_CACHE_TTL %q is not a non-negative duration (e.g. 30s)", ttlValue))
+	} else {
+		c.QueryCacheTTL = ttl
+	}
+
+	raw := os.Getenv("QUERY_CACHE_TTLS")
+	i = rep.add("QUERY_CACHE_TTLS", "comma-separated route=duration pairs", raw, false, false)
+	if strings.TrimSpace(raw) == "" {
+		return
+	}
+	ttls := make(map[string]time.Duration)
+	for _, pair := range strings.Split(raw, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		pattern, dur, ok := strings.Cut(pair, "=")
+		pattern, dur = strings.TrimSpace(pattern), strings.TrimSpace(dur)
+		if !ok || !strings.HasPrefix(pattern, "/") || dur == "" {
+			rep.fail(i, fmt.Errorf("QUERY_CACHE_TTLS entry %q must be a route pattern=duration pair", pair))
+			continue
+		}
+		v, err := time.ParseDuration(dur)
+		if err != nil || v < 0 {
+			rep.fail(i, fmt.Errorf("QUERY_CACHE_TTLS %s: %q is not a non-negative duration", pattern, dur))
+			continue
+		}
+		ttls[pattern] = v
+	}
+	if len(ttls) > 0 {
+		c.QueryCacheTTLs = ttls
+	}
+}
+
+// loadRateLimits reads the HTTP API rate-limit settings. Alternate variable
+// names are accepted for compatibility with older deployment configurations;
+// the canonical names are documented in .env.example.
+func (c *Config) loadRateLimits(rep *Report) {
+	enabledValue, enabledName := firstEnv("RATE_LIMIT_ENABLED", "RATE_LIMITING_ENABLED")
+	if enabledValue == "" {
+		enabledValue = "true"
+	}
+	i := rep.add("RATE_LIMIT_ENABLED", "boolean", enabledValue, false, false)
+	if enabled, err := strconv.ParseBool(enabledValue); err != nil {
+		rep.fail(i, fmt.Errorf("%s: %w", enabledName, err))
+	} else {
+		c.RateLimitEnabled = enabled
+	}
+
+	perIPValue, perIPName := firstEnv("RATE_LIMIT_PER_IP", "RATE_LIMIT_IP",
+		"RATE_LIMIT_REQUESTS_PER_IP", "RATE_LIMIT_IP_RPM", "RATE_LIMIT_PER_IP_RPM",
+		"RATE_LIMIT_IP_PER_MINUTE", "RATE_LIMIT_PER_IP_PER_MINUTE", "RATE_LIMIT_MAX_PER_IP")
+	if perIPValue == "" {
+		perIPValue = "120"
+	}
+	i = rep.add("RATE_LIMIT_PER_IP", "non-negative integer; 0 disables", perIPValue, false, false)
+	perIP, err := strconv.Atoi(perIPValue)
+	if err != nil || perIP < 0 {
+		rep.fail(i, fmt.Errorf("%s %q must be a non-negative integer", perIPName, perIPValue))
+	} else {
+		c.RateLimitPerIP = perIP
+	}
+
+	perKeyValue, perKeyName := firstEnv("RATE_LIMIT_PER_KEY", "RATE_LIMIT_KEY",
+		"RATE_LIMIT_REQUESTS_PER_KEY", "RATE_LIMIT_KEY_RPM", "RATE_LIMIT_PER_KEY_RPM",
+		"RATE_LIMIT_KEY_PER_MINUTE", "RATE_LIMIT_PER_KEY_PER_MINUTE", "RATE_LIMIT_MAX_PER_KEY")
+	if perKeyValue == "" {
+		perKeyValue = "600"
+	}
+	i = rep.add("RATE_LIMIT_PER_KEY", "non-negative integer; 0 disables", perKeyValue, false, false)
+	perKey, err := strconv.Atoi(perKeyValue)
+	if err != nil || perKey < 0 {
+		rep.fail(i, fmt.Errorf("%s %q must be a non-negative integer", perKeyName, perKeyValue))
+	} else {
+		c.RateLimitPerKey = perKey
+	}
+
+	windowValue, windowName := firstEnv("RATE_LIMIT_WINDOW", "RATE_LIMIT_PERIOD")
+	if windowValue == "" {
+		windowValue = "1m"
+	}
+	i = rep.add("RATE_LIMIT_WINDOW", "positive duration", windowValue, false, false)
+	window, err := time.ParseDuration(windowValue)
+	if err != nil || window <= 0 {
+		rep.fail(i, fmt.Errorf("%s %q must be a positive duration (e.g. 1m)", windowName, windowValue))
+	} else {
+		c.RateLimitWindow = window
+	}
+}
+
+// firstEnv returns the first non-empty environment variable among names and
+// the name that supplied it (or names[0] when none is set).
+func firstEnv(names ...string) (value, name string) {
+	for _, n := range names {
+		if v := os.Getenv(n); v != "" {
+			return v, n
+		}
+	}
+	return "", names[0]
 }
 
 func parseWebhookAPIKeys(raw, adminToken string) ([]string, error) {
@@ -718,6 +1257,18 @@ func parseWebhookAPIKeys(raw, adminToken string) ([]string, error) {
 		keys = append(keys, key)
 	}
 	return keys, nil
+}
+
+// LoadEventFilter reads INGEST_EVENT_TYPES alone, for commands that need no
+// other configuration.
+func LoadEventFilter() (soroban.EventFilter, error) {
+	f, err := soroban.ParseEventFilter(os.Getenv("INGEST_EVENT_TYPES"))
+	if err != nil {
+		return f, fmt.Errorf("INGEST_EVENT_TYPES: %w", err)
+	}
+	return f, nil
+}
+
 // loadPosterSecret returns the poster secret from SUPPLY_POSTER_SECRET or,
 // preferably, from the file named by SUPPLY_POSTER_SECRET_FILE. Setting both
 // is an error. Trailing whitespace is trimmed because secret files written by
@@ -731,12 +1282,13 @@ func loadPosterSecret() (string, error) {
 	if path == "" {
 		return env, nil
 	}
-	b, err := os.ReadFile(path)
+	b, err := os.ReadFile(path) //nolint:gosec // the operator names this file in the environment
 	if err != nil {
 		return "", fmt.Errorf("SUPPLY_POSTER_SECRET_FILE: %w", err)
 	}
 	return strings.TrimRightFunc(string(b), unicode.IsSpace), nil
 }
+
 // IsProduction reports whether the GraphQL endpoint must hide introspection.
 func (c Config) IsProduction() bool { return c.Environment == "production" }
 
@@ -780,6 +1332,14 @@ func (c *Config) ResolveSecrets(ctx context.Context, p secrets.Provider) error {
 			c.DatabasePassword = v
 		}
 	}
+	if c.DatabaseReadReplicaPasswordName != "" {
+		v, err := p.Get(ctx, c.DatabaseReadReplicaPasswordName)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("DATABASE_READ_REPLICA_PASSWORD_SECRET_NAME %q: %w", c.DatabaseReadReplicaPasswordName, err))
+		} else {
+			c.DatabaseReadReplicaPassword = v
+		}
+	}
 	return errors.Join(errs...)
 }
 
@@ -787,11 +1347,43 @@ func (c *Config) ResolveSecrets(ctx context.Context, p secrets.Provider) error {
 // credentials were supplied, never their values.
 func (c Config) LogValue() slog.Value {
 	return slog.GroupValue(
+		slog.String("profile", c.Profile),
 		slog.String("network", c.Network),
 		slog.String("secrets_provider", c.SecretsProvider),
 		slog.Bool("poster_secret_set", c.PosterSecret != ""),
 		slog.Bool("database_password_set", c.DatabasePassword != ""),
+		slog.Bool("database_read_replica_url_set", c.DatabaseReadReplicaURL != ""),
+		slog.Bool("database_read_replica_password_set", c.DatabaseReadReplicaPassword != ""),
 	)
+}
+
+// normalizeOrigin validates a CORS origin as an absolute http(s) origin with
+// no path, query, fragment or userinfo, and returns its canonical form. Browsers
+// send an Origin header without a trailing slash; accepting one here would
+// create a whitelist entry that never matches.
+func normalizeOrigin(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("not a valid origin: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", errors.New("must be an absolute http:// or https:// origin")
+	}
+	if u.Host == "" {
+		return "", errors.New("must include a host")
+	}
+	if u.User != nil {
+		return "", errors.New("must not include userinfo")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("must not include a query or fragment")
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", errors.New("must not include a path")
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host), nil
+}
+
 // validateURL checks that raw is an absolute http(s) URL with a host.
 func validateURL(raw string) error {
 	u, err := url.Parse(raw)
@@ -803,6 +1395,41 @@ func validateURL(raw string) error {
 	}
 	if u.Host == "" {
 		return errors.New("must include a host")
+	}
+	return nil
+}
+
+func validatePostgresURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("not a valid URL: %w", err)
+	}
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return errors.New("must use the postgres:// or postgresql:// scheme")
+	}
+	if u.Host == "" {
+		return errors.New("must include a host")
+	}
+	return nil
+}
+
+// validateRedisURL checks a Redis connection URL accepted by go-redis.
+func validateRedisURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("not a valid URL: %w", err)
+	}
+	switch u.Scheme {
+	case "redis", "rediss":
+		if u.Host == "" {
+			return errors.New("must include a host")
+		}
+	case "unix":
+		if u.Path == "" {
+			return errors.New("unix URL must include a socket path")
+		}
+	default:
+		return errors.New("must use redis://, rediss:// or unix://")
 	}
 	return nil
 }
@@ -833,12 +1460,32 @@ func (c Config) Format(s fmt.State, verb rune) {
 // String and Format methods on the redacted copy.
 type configWithoutSecret Config
 
-// redact replaces a non-empty secret with a placeholder.
+// redact replaces each non-empty backend credential with a placeholder.
 func (c Config) redact() Config {
+	if c.DatabaseURL != "" {
+		c.DatabaseURL = "[REDACTED]"
+	}
+	if c.DatabaseReadReplicaURL != "" {
+		c.DatabaseReadReplicaURL = "[REDACTED]"
+	}
 	if c.PosterSecret != "" {
 		c.PosterSecret = "[REDACTED]"
 	}
+	if c.DatabasePassword != "" {
+		c.DatabasePassword = "[REDACTED]"
+	}
+	if c.Backup.SecretAccessKey != "" {
+		c.Backup.SecretAccessKey = "[REDACTED]"
+	}
+	if c.Pushgateway.Password != "" {
+		c.Pushgateway.Password = "[REDACTED]"
+	}
+	if c.DatabaseReadReplicaPassword != "" {
+		c.DatabaseReadReplicaPassword = "[REDACTED]"
+	}
 	return c
+}
+
 // LogLevels holds the configured log level names for the indexer and its
 // individual components.
 type LogLevels struct {
@@ -852,7 +1499,9 @@ type LogLevels struct {
 // (LOG_LEVEL_API, LOG_LEVEL_WORKER, LOG_LEVEL_INGEST) from the environment.
 // Unset or empty component variables fall back to LOG_LEVEL.
 func LoadLogLevels() LogLevels {
-	def := envOr("LOG_LEVEL", "info")
+	// An unknown profile is reported by Validate; it has no defaults here.
+	profile, _ := currentProfile()
+	def := profile.envOr("LOG_LEVEL", "info")
 	return LogLevels{
 		Default: def,
 		API:     envOr("LOG_LEVEL_API", def),
